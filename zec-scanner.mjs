@@ -239,18 +239,14 @@ export function formatAlert(kind, ep, ctx) {
   if (kind === 'long') {
     const fr = freshness(ep, priceNow, nowMs, cfg);
     lines.push('🔴 ZEC · веер ликвидаций ЛОНГОВ (Hyperliquid)');
-    let status = '✅ СВЕЖИЙ ВХОД';
-    if (fr.stale && fr.bounced) status = `⛔ ПРОТУХ (${fr.ageMin.toFixed(1)} > ${cfg.maxAgeMin} мин) / УШЛА ВВЕРХ (${fmtPct(fr.shiftPct)} > ${cfg.maxBouncePct}%)`;
-    else if (fr.stale) status = `⛔ ПРОТУХ (${fr.ageMin.toFixed(1)} > ${cfg.maxAgeMin} мин)`;
-    else if (fr.bounced) status = `⛔ УШЛА ВВЕРХ (${fmtPct(fr.shiftPct)} > ${cfg.maxBouncePct}%)`;
-    lines.push(`Статус: ${status}`);
+    if (fr.bounced) lines.push(`Статус: ⛔ УШЛА ВВЕРХ (${fmtPct(fr.shiftPct)} > ${cfg.maxBouncePct}%)`);
   } else {
     lines.push('🟢 ZEC · веер ликвидаций ШОРТОВ (Hyperliquid)');
     lines.push(`Внимание: окно наблюдения за выходом из лонгов до ${fmtBkk(ep.breachMs + cfg.exitWatchMin * MIN).slice(0, 5)} (${cfg.exitWatchMin} мин)`);
   }
   lines.push(`Пробой: ${fmtBkk(ep.breachMs)} · ${fmtUsd(ep.vol)} · ${ep.addrs} адресов за ${cfg.windowMin} мин`);
   lines.push(`Цена пробоя ${ep.breachPx.toFixed(2)} → сейчас ${priceNow ? priceNow.toFixed(2) : '—'} (${fmtPct(shift)})`);
-  lines.push(`Возраст сигнала: ${ageMin.toFixed(1)} мин`);
+  lines.push(`Прошло после ликвидаций: ${ageMin.toFixed(1)} мин`);
   const cr = credits?.remaining;
   lines.push(`Ironflow: ${cr == null ? 'остаток неизвестен' : `осталось ${cr}${credits.limit ? `/${credits.limit}` : ''} кредитов`}`);
   lines.push(`🕒 ${fmtBkk(nowMs, true)} (UTC+7)`);
