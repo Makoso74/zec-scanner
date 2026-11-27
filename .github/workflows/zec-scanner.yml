@@ -12,13 +12,36 @@ on:
         description: "DRY_RUN: log alerts, do not send to Telegram"
         type: boolean
         default: false
+      test_tg:
+        description: "TEST_TG: send one test Telegram message and exit"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
   actions: write   # gh run list / gh workflow run (self-restart) + cache
 
 jobs:
+  test-tg:
+    if: github.event_name == 'workflow_dispatch' && inputs.test_tg
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Send test message to Telegram
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: |
+          if [ -z "$TG_BOT_TOKEN" ] || [ -z "$TG_CHAT_ID" ]; then
+            echo "Missing TG_BOT_TOKEN or TG_CHAT_ID secret"
+            exit 1
+          fi
+          curl -fsS -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+            -H "content-type: application/json" \
+            -d "{\"chat_id\":\"${TG_CHAT_ID}\",\"text\":\"✅ ZEC Scanner: тест уведомлений из GitHub Actions работает\"}"
+
   guard:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.test_tg) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
