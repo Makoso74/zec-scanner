@@ -83,9 +83,9 @@ jobs:
           RUN_DURATION_SEC: "19500"
           STATE_PATH: state.json
           # thresholds (defaults shown, edit here if needed)
-          GATE_MOVE_PCT: "0.8"
+          GATE_MOVE_PCT: "0.9"
           HEARTBEAT_IRONFLOW_MIN: "60"
-          IRONFLOW_MIN_GAP_SEC: "180"
+          IRONFLOW_MIN_GAP_SEC: "120"
           IRONFLOW_DAILY_BUDGET: "90"
           MIN_LIQ_USD: "50000"
           MIN_LIQ_ADDRS: "5"
