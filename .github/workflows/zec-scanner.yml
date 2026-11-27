@@ -1,0 +1,110 @@
+name: ZEC Scanner
+
+# Same timer scheme as PredictRadar snapshot.yml:
+# one long job (~5 h 25 min, a tick every 60 s), then it re-dispatches itself.
+# Hourly cron is only a safety net: the guard exits in seconds if a loop is already running.
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "DRY_RUN: log alerts, do not send to Telegram"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: write   # gh run list / gh workflow run (self-restart) + cache
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - name: Skip cron run if a loop is already active
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          SELF_ID: ${{ github.run_id }}
+        run: |
+          if [ "$EVENT" != "schedule" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          busy=$(gh run list --workflow zec-scanner.yml --limit 30 --json databaseId,status \
+            --jq "[.[] | select(.databaseId != $SELF_ID and (.status == \"in_progress\" or .status == \"queued\" or .status == \"pending\" or .status == \"waiting\" or .status == \"requested\"))] | length" \
+            || echo 0)
+          if [ "${busy:-0}" -gt 0 ]; then
+            echo "Another scanner run is active ($busy), skipping."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  scan:
+    needs: guard
+    if: needs.guard.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    # Never two loops at once; a new run waits for the old one.
+    concurrency:
+      group: zec-scanner
+      cancel-in-progress: false
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Restore state
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: zec-scanner-state-${{ github.run_id }}
+          restore-keys: zec-scanner-state-
+
+      - name: Scanner loop (tick 60 s, ~5 h 25 min)
+        timeout-minutes: 335
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          IRONFLOW_API_KEY: ${{ secrets.IRONFLOW_API_KEY }}   # optional
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+          POLL_INTERVAL_SEC: "60"
+          RUN_DURATION_SEC: "19500"
+          STATE_PATH: state.json
+          # thresholds (defaults shown, edit here if needed)
+          GATE_MOVE_PCT: "0.8"
+          HEARTBEAT_IRONFLOW_MIN: "60"
+          IRONFLOW_MIN_GAP_SEC: "180"
+          IRONFLOW_DAILY_BUDGET: "90"
+          MIN_LIQ_USD: "50000"
+          MIN_LIQ_ADDRS: "5"
+          MAX_AGE_MIN: "8"
+          MAX_BOUNCE_PCT: "0.7"
+          EPISODE_COOLDOWN_MIN: "20"
+        run: node zec-scanner.mjs
+
+      - name: Save state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: zec-scanner-state-${{ github.run_id }}
+
+      - name: Restart itself
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DRY: ${{ inputs.dry_run && 'true' || 'false' }}
+        run: gh workflow run zec-scanner.yml --ref "${{ github.ref_name }}" -f dry_run="$DRY"
