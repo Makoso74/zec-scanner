@@ -1,0 +1,460 @@
+#!/usr/bin/env node
+// ZEC Radar scanner: Hyperliquid ZEC liquidation fans -> Telegram.
+// Node 20+, ESM, zero dependencies. Run: node zec-scanner.mjs [--once]
+//
+// Each tick (default 60 s):
+//   1. Free gate: Hyperliquid 1m candles (last 15 min). Price move over 5 min
+//      or a volume spike opens the gate; otherwise Ironflow is NOT called,
+//      except a heartbeat call every HEARTBEAT_IRONFLOW_MIN (quiet cascades).
+//   2. Ironflow REST: ZEC-PERP liquidations for the last LOOKBACK_MIN.
+//   3. Fan detection per side in a sliding 5-min window (USD volume + unique addresses).
+//   4. One Telegram alert per episode; long fans carry the freshness verdict.
+
+import { readFile, writeFile, rename } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
+
+const MIN = 60_000;
+const HL_URL = 'https://api.hyperliquid.xyz/info';
+const IRONFLOW_URL = 'https://api.ironflow.sh/v1/liquidations';
+const USER_AGENT = 'zec-scanner/1.0 (personal GitHub Actions bot)';
+
+// ---------- config ----------
+export function loadConfig(env = process.env) {
+  const num = (k, d) => {
+    const v = env[k];
+    if (v === undefined || v === '') return d;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : d;
+  };
+  const flag = (k, d) => {
+    const v = env[k];
+    if (v === undefined || v === '') return d;
+    return /^(1|true|yes|on)$/i.test(v);
+  };
+  return {
+    coin: env.HL_COIN || 'ZEC',
+    market: env.IRONFLOW_MARKET || 'ZEC-PERP',
+    pollIntervalSec: num('POLL_INTERVAL_SEC', 60),
+    runDurationSec: num('RUN_DURATION_SEC', 19500),
+    tickTimeoutSec: num('TICK_TIMEOUT_SEC', 45),
+    gateMovePct: num('GATE_MOVE_PCT', 0.8),
+    gateVolRatio: num('GATE_VOL_RATIO', 0), // e.g. 3 = last-5m avg volume x3 vs previous 10 min; 0 = off (costs credits)
+    heartbeatIronflowMin: num('HEARTBEAT_IRONFLOW_MIN', 60), // 0 = off
+    ironflowMinGapSec: num('IRONFLOW_MIN_GAP_SEC', 180), // min pause between Ironflow calls
+    ironflowDailyBudget: num('IRONFLOW_DAILY_BUDGET', 90), // own cap, rolling 24 h (free key: 100/day, 3000/month)
+    lookbackMin: num('LOOKBACK_MIN', 25),
+    windowMin: num('WINDOW_MIN', 5),
+    minLiqUsd: num('MIN_LIQ_USD', 50_000),
+    minLiqAddrs: num('MIN_LIQ_ADDRS', 5),
+    maxAgeMin: num('MAX_AGE_MIN', 8),
+    maxBouncePct: num('MAX_BOUNCE_PCT', 0.7),
+    episodeCooldownMin: num('EPISODE_COOLDOWN_MIN', 20),
+    exitWatchMin: num('EXIT_WATCH_MIN', 60),
+    lowCredits: num('IRONFLOW_LOW_CREDITS', 10),
+    lowCreditsBackoffMin: num('IRONFLOW_LOW_BACKOFF_MIN', 60),
+    rateLimitBackoffMin: num('IRONFLOW_429_BACKOFF_MIN', 15),
+    errorBackoffMin: num('IRONFLOW_ERROR_BACKOFF_MIN', 3),
+    maxPages: num('IRONFLOW_MAX_PAGES', 3),
+    notifyShorts: flag('NOTIFY_SHORTS', true),
+    sendStale: flag('SEND_STALE', true), // false = stale/bounced long fans are only logged
+    dryRun: flag('DRY_RUN', false),
+    ironflowKey: env.IRONFLOW_API_KEY || '',
+    tgToken: env.TG_BOT_TOKEN || '',
+    tgChatId: env.TG_CHAT_ID || '',
+    statePath: env.STATE_PATH || 'state.json',
+  };
+}
+
+// ---------- state ----------
+export function emptyState() {
+  return {
+    v: 1,
+    fills: [], // deduped liquidation fills {k, ts, side, px, sz, usd, addr}
+    episodes: { long: null, short: null },
+    lastEpisodeEnd: { long: 0, short: 0 },
+    ironflow: { lastCallMs: 0, backoffUntilMs: 0, remaining: null, limit: null, lastError: '', calls: [] },
+    stats: { ticks: 0, ironflowCalls: 0, alerts: 0 },
+  };
+}
+
+export async function loadState(path) {
+  try {
+    const s = JSON.parse(await readFile(path, 'utf8'));
+    const base = emptyState();
+    return {
+      ...base, ...s,
+      episodes: { ...base.episodes, ...(s.episodes || {}) },
+      lastEpisodeEnd: { ...base.lastEpisodeEnd, ...(s.lastEpisodeEnd || {}) },
+      ironflow: { ...base.ironflow, ...(s.ironflow || {}) },
+      stats: { ...base.stats, ...(s.stats || {}) },
+      fills: Array.isArray(s.fills) ? s.fills : [],
+    };
+  } catch {
+    return emptyState();
+  }
+}
+
+export async function saveState(path, state) {
+  const tmp = `${path}.tmp`;
+  await writeFile(tmp, JSON.stringify(state));
+  await rename(tmp, path);
+}
+
+// ---------- helpers ----------
+const sideKey = (side) => (side === 'sell' ? 'long' : side === 'buy' ? 'short' : null);
+
+export function fmtBkk(ms, withDate = false) {
+  const d = new Date(ms + 7 * 3600_000);
+  const p = (n) => String(n).padStart(2, '0');
+  const t = `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
+  return withDate ? `${p(d.getUTCDate())}.${p(d.getUTCMonth() + 1)} ${t}` : t;
+}
+
+const fmtUsd = (v) => (v >= 1e6 ? `$${(v / 1e6).toFixed(2)} млн` : `$${(v / 1e3).toFixed(1)}k`);
+const fmtPct = (v) => `${v >= 0 ? '+' : '−'}${Math.abs(v).toFixed(2)}%`;
+
+export function normalizeFill(r) {
+  const side = sideKey(r.side);
+  const px = Number(r.price);
+  const sz = Number(r.size);
+  const ts = Number(r.timestamp);
+  if (!side || !Number.isFinite(px) || !Number.isFinite(sz) || !Number.isFinite(ts)) return null;
+  return {
+    k: `${r.market}|${r.block_number}|${r.sequence}`,
+    ts, side, px, sz, usd: px * sz, addr: String(r.address || '').toLowerCase(),
+  };
+}
+
+// Merge new Ironflow rows into state.fills, dedup by market+block_number+sequence.
+export function mergeFills(state, rows, nowMs, keepMin) {
+  const seen = new Set(state.fills.map((f) => f.k));
+  let added = 0;
+  for (const r of rows) {
+    const f = normalizeFill(r);
+    if (!f || seen.has(f.k)) continue;
+    seen.add(f.k);
+    state.fills.push(f);
+    added++;
+  }
+  const cutoff = nowMs - keepMin * MIN;
+  state.fills = state.fills.filter((f) => f.ts >= cutoff).sort((a, b) => a.ts - b.ts || (a.k < b.k ? -1 : 1));
+  return added;
+}
+
+// ---------- gate ----------
+// candles: Hyperliquid candleSnapshot rows. Only closed candles are used.
+export function shouldTriggerGate(candles, nowMs, cfg, ironflowState) {
+  const closed = (candles || [])
+    .map((c) => ({ t: +c.t, o: +c.o, h: +c.h, l: +c.l, c: +c.c, v: +c.v }))
+    .filter((c) => Number.isFinite(c.c) && c.t + MIN <= nowMs)
+    .sort((a, b) => a.t - b.t);
+  const res = { open: false, reason: 'quiet', movePct: 0, dropPct: 0, risePct: 0, volRatio: 0, priceNow: null, candles: closed.length };
+  const sinceHb = nowMs - (ironflowState?.lastCallMs || 0);
+  const hbDue = cfg.heartbeatIronflowMin > 0 && sinceHb >= cfg.heartbeatIronflowMin * MIN;
+
+  if (closed.length) {
+    const last5 = closed.slice(-cfg.windowMin);
+    const prev = closed.slice(0, -cfg.windowMin);
+    const close = closed[closed.length - 1].c;
+    const hi = Math.max(...last5.map((c) => c.h));
+    const lo = Math.min(...last5.map((c) => c.l));
+    res.priceNow = close;
+    res.dropPct = ((hi - close) / hi) * 100;
+    res.risePct = ((close - lo) / lo) * 100;
+    res.movePct = Math.max(res.dropPct, res.risePct);
+    const avg = (a) => a.reduce((s, c) => s + c.v, 0) / a.length;
+    if (prev.length >= 3) {
+      const base = avg(prev);
+      res.volRatio = base > 0 ? avg(last5) / base : 0;
+    }
+    if (res.movePct >= cfg.gateMovePct) { res.open = true; res.reason = `move ${res.movePct.toFixed(2)}%`; }
+    else if (cfg.gateVolRatio > 0 && res.volRatio >= cfg.gateVolRatio) { res.open = true; res.reason = `volume x${res.volRatio.toFixed(1)}`; }
+  } else {
+    res.reason = 'no candles';
+  }
+  if (!res.open && hbDue) { res.open = true; res.reason = 'heartbeat'; }
+  return res;
+}
+
+// ---------- fan detection ----------
+// First moment (fill time t) after sinceMs when the window (t-5m, t] reaches
+// both thresholds. Only fills newer than sinceMs count.
+export function detectFan(fills, side, cfg, sinceMs = 0) {
+  const arr = fills.filter((f) => f.side === side && f.ts > sinceMs).sort((a, b) => a.ts - b.ts);
+  const win = cfg.windowMin * MIN;
+  let lo = 0;
+  let vol = 0;
+  const addrCount = new Map();
+  for (let hi = 0; hi < arr.length; hi++) {
+    const f = arr[hi];
+    vol += f.usd;
+    addrCount.set(f.addr, (addrCount.get(f.addr) || 0) + 1);
+    while (arr[lo].ts <= f.ts - win) {
+      const o = arr[lo++];
+      vol -= o.usd;
+      const n = addrCount.get(o.addr) - 1;
+      if (n) addrCount.set(o.addr, n); else addrCount.delete(o.addr);
+    }
+    // include every fill with the same timestamp (one liquidation batch)
+    if (hi + 1 < arr.length && arr[hi + 1].ts === f.ts) continue;
+    if (vol >= cfg.minLiqUsd && addrCount.size >= cfg.minLiqAddrs) {
+      return { triggered: true, side, breachMs: f.ts, breachPx: f.px, vol, addrs: addrCount.size, firstMs: arr[lo].ts, idx: hi };
+    }
+  }
+  return { triggered: false, side, fills: arr.length };
+}
+
+// Fills of one side that continue the episode (gap between fills <= cooldown).
+function extendEpisode(ep, fills, side, cfg) {
+  const gap = cfg.episodeCooldownMin * MIN;
+  const addrs = new Set(ep.addrList || []);
+  const keys = new Set(ep.keys || []);
+  for (const f of fills) {
+    if (f.side !== side || f.ts < ep.lastFillMs || keys.has(f.k)) continue;
+    if (f.ts - ep.lastFillMs > gap) break;
+    keys.add(f.k);
+    ep.lastFillMs = f.ts;
+    ep.totalUsd += f.usd;
+    ep.fills++;
+    addrs.add(f.addr);
+  }
+  ep.addrList = [...addrs];
+  ep.keys = [...keys];
+}
+
+export function freshness(ep, priceNow, nowMs, cfg) {
+  const ageMin = (nowMs - ep.breachMs) / MIN;
+  const shiftPct = priceNow ? ((priceNow - ep.breachPx) / ep.breachPx) * 100 : 0;
+  const stale = ageMin > cfg.maxAgeMin;
+  const bounced = shiftPct > cfg.maxBouncePct;
+  return { ageMin, shiftPct, stale, bounced, fresh: !stale && !bounced };
+}
+
+// ---------- message ----------
+export function formatAlert(kind, ep, ctx) {
+  const { priceNow, cfg, credits, nowMs } = ctx;
+  const lines = [];
+  const shift = priceNow ? ((priceNow - ep.breachPx) / ep.breachPx) * 100 : 0;
+  const ageMin = (nowMs - ep.breachMs) / MIN;
+  if (kind === 'long') {
+    const fr = freshness(ep, priceNow, nowMs, cfg);
+    lines.push('🔴 ZEC · веер ликвидаций ЛОНГОВ (Hyperliquid)');
+    let status = '✅ СВЕЖИЙ ВХОД';
+    if (fr.stale && fr.bounced) status = `⛔ ПРОТУХ (${fr.ageMin.toFixed(1)} > ${cfg.maxAgeMin} мин) / УШЛА ВВЕРХ (${fmtPct(fr.shiftPct)} > ${cfg.maxBouncePct}%)`;
+    else if (fr.stale) status = `⛔ ПРОТУХ (${fr.ageMin.toFixed(1)} > ${cfg.maxAgeMin} мин)`;
+    else if (fr.bounced) status = `⛔ УШЛА ВВЕРХ (${fmtPct(fr.shiftPct)} > ${cfg.maxBouncePct}%)`;
+    lines.push(`Статус: ${status}`);
+  } else {
+    lines.push('🟢 ZEC · веер ликвидаций ШОРТОВ (Hyperliquid)');
+    lines.push(`Внимание: окно наблюдения за выходом из лонгов до ${fmtBkk(ep.breachMs + cfg.exitWatchMin * MIN).slice(0, 5)} (${cfg.exitWatchMin} мин)`);
+  }
+  lines.push(`Пробой: ${fmtBkk(ep.breachMs)} · ${fmtUsd(ep.vol)} · ${ep.addrs} адресов за ${cfg.windowMin} мин`);
+  lines.push(`Цена пробоя ${ep.breachPx.toFixed(2)} → сейчас ${priceNow ? priceNow.toFixed(2) : '—'} (${fmtPct(shift)})`);
+  lines.push(`Возраст сигнала: ${ageMin.toFixed(1)} мин`);
+  const cr = credits?.remaining;
+  lines.push(`Ironflow: ${cr == null ? 'остаток неизвестен' : `осталось ${cr}${credits.limit ? `/${credits.limit}` : ''} кредитов`}`);
+  lines.push(`🕒 ${fmtBkk(nowMs, true)} (UTC+7)`);
+  return lines.join('\n');
+}
+
+// ---------- network ----------
+async function postJson(fetchFn, url, body, timeoutMs) {
+  const r = await fetchFn(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'user-agent': USER_AGENT },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!r.ok) throw new Error(`HTTP ${r.status} ${url}`);
+  return r.json();
+}
+
+export async function fetchCandles(fetchFn, cfg, nowMs) {
+  return postJson(fetchFn, HL_URL, {
+    type: 'candleSnapshot',
+    req: { coin: cfg.coin, interval: '1m', startTime: nowMs - 15 * MIN, endTime: nowMs },
+  }, 10_000);
+}
+
+// Returns {ok, rows, credits, status}. Never throws.
+export async function fetchIronflow(fetchFn, cfg, nowMs) {
+  const from = nowMs - cfg.lookbackMin * MIN;
+  const headers = { accept: 'application/json', 'user-agent': USER_AGENT };
+  if (cfg.ironflowKey) headers.authorization = `Bearer ${cfg.ironflowKey}`;
+  const rows = [];
+  let cursor = null;
+  let credits = null;
+  try {
+    for (let page = 0; page < cfg.maxPages; page++) {
+      const q = new URLSearchParams({ market: cfg.market, from: String(from), to: String(nowMs), limit: '1000' });
+      if (cursor) q.set('cursor', cursor);
+      const r = await fetchFn(`${IRONFLOW_URL}?${q}`, { headers, signal: AbortSignal.timeout(15_000) });
+      if (r.status === 429) {
+        const ra = Number(r.headers?.get?.('retry-after'));
+        return { ok: false, status: 429, rows, credits, retryAfterSec: Number.isFinite(ra) && ra > 0 ? ra : null };
+      }
+      if (!r.ok) return { ok: false, status: r.status, rows, credits };
+      const j = await r.json();
+      if (Array.isArray(j.data)) rows.push(...j.data);
+      if (j.credits) credits = j.credits;
+      cursor = j.pagination?.has_more ? j.pagination.next_cursor : null;
+      if (!cursor) break;
+    }
+    return { ok: true, status: 200, rows, credits };
+  } catch (e) {
+    return { ok: false, status: 0, rows, credits, error: String(e?.message || e) };
+  }
+}
+
+export async function sendTelegram(fetchFn, cfg, text, log = console.log) {
+  if (cfg.dryRun || !cfg.tgToken || !cfg.tgChatId) {
+    log(`[telegram:${cfg.dryRun ? 'dry-run' : 'no-secrets'}]\n${text}`);
+    return { ok: true, sent: false };
+  }
+  try {
+    const r = await fetchFn(`https://api.telegram.org/bot${cfg.tgToken}/sendMessage`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ chat_id: cfg.tgChatId, text, disable_web_page_preview: true }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!r.ok) { log(`telegram HTTP ${r.status}`); return { ok: false, sent: false }; }
+    return { ok: true, sent: true };
+  } catch (e) {
+    log(`telegram error: ${e?.message || e}`);
+    return { ok: false, sent: false };
+  }
+}
+
+// ---------- one tick ----------
+export async function runTick({ cfg, state, fetchFn = fetch, nowMs = Date.now(), log = console.log }) {
+  const out = { gate: null, ironflowCalled: false, ironflow: null, alerts: [], added: 0 };
+  state.stats.ticks++;
+
+  let candles = [];
+  try { candles = await fetchCandles(fetchFn, cfg, nowMs); }
+  catch (e) { log(`candles failed: ${e?.message || e}`); }
+
+  const gate = shouldTriggerGate(candles, nowMs, cfg, state.ironflow);
+  out.gate = gate;
+
+  const ifs = state.ironflow;
+  if (!gate.open) return out;
+  if (nowMs < ifs.backoffUntilMs) {
+    gate.reason += ` (Ironflow backoff до ${fmtBkk(ifs.backoffUntilMs)})`;
+    return out;
+  }
+  if (nowMs - (ifs.lastCallMs || 0) < cfg.ironflowMinGapSec * 1000) {
+    gate.reason += ' (Ironflow: пауза между запросами)';
+    return out;
+  }
+  ifs.calls = (ifs.calls || []).filter((t) => t > nowMs - 1440 * MIN);
+  if (cfg.ironflowDailyBudget > 0 && ifs.calls.length >= cfg.ironflowDailyBudget) {
+    gate.reason += ` (Ironflow: дневной бюджет ${cfg.ironflowDailyBudget} исчерпан)`;
+    return out;
+  }
+
+  out.ironflowCalled = true;
+  state.stats.ironflowCalls++;
+  ifs.lastCallMs = nowMs;
+  ifs.calls.push(nowMs);
+  const res = await fetchIronflow(fetchFn, cfg, nowMs);
+  out.ironflow = res;
+  if (res.credits?.daily) {
+    ifs.remaining = res.credits.daily.remaining;
+    ifs.limit = res.credits.daily.limit;
+  }
+  if (!res.ok) {
+    const mins = res.status === 429
+      ? Math.max(cfg.rateLimitBackoffMin, (res.retryAfterSec || 0) / 60)
+      : cfg.errorBackoffMin;
+    ifs.backoffUntilMs = nowMs + mins * MIN;
+    ifs.lastError = `HTTP ${res.status}${res.error ? ' ' + res.error : ''}`;
+    log(`Ironflow failed (${ifs.lastError}), backoff ${mins} min`);
+    if (!res.rows.length) return out;
+  } else {
+    ifs.lastError = '';
+  }
+  if (ifs.remaining != null && ifs.remaining <= cfg.lowCredits) {
+    ifs.backoffUntilMs = Math.max(ifs.backoffUntilMs, nowMs + cfg.lowCreditsBackoffMin * MIN);
+    log(`Ironflow credits low (${ifs.remaining}), backoff ${cfg.lowCreditsBackoffMin} min`);
+  }
+
+  out.added = mergeFills(state, res.rows, nowMs, cfg.lookbackMin + cfg.episodeCooldownMin + 15);
+  const priceNow = gate.priceNow ?? state.fills.at(-1)?.px ?? null;
+
+  for (const side of ['long', 'short']) {
+    let ep = state.episodes[side];
+    if (ep) {
+      extendEpisode(ep, state.fills, side, cfg);
+      if (nowMs - ep.lastFillMs > cfg.episodeCooldownMin * MIN) {
+        state.lastEpisodeEnd[side] = ep.lastFillMs;
+        state.episodes[side] = ep = null;
+      } else {
+        continue; // same episode, already alerted
+      }
+    }
+    const fan = detectFan(state.fills, side, cfg, state.lastEpisodeEnd[side] || 0);
+    if (!fan.triggered) continue;
+    ep = {
+      side, breachMs: fan.breachMs, breachPx: fan.breachPx, vol: fan.vol, addrs: fan.addrs,
+      lastFillMs: fan.firstMs - 1, totalUsd: 0, fills: 0, addrList: [], alertedMs: nowMs,
+    };
+    extendEpisode(ep, state.fills, side, cfg); // window fills + everything that continues the wave
+    state.episodes[side] = ep;
+
+    const fr = freshness(ep, priceNow, nowMs, cfg);
+    let send = true;
+    if (side === 'short' && !cfg.notifyShorts) send = false;
+    if (side === 'long' && !fr.fresh && !cfg.sendStale) send = false;
+    const text = formatAlert(side, ep, { priceNow, cfg, credits: { remaining: ifs.remaining, limit: ifs.limit }, nowMs });
+    if (send) {
+      const tg = await sendTelegram(fetchFn, cfg, text, log);
+      state.stats.alerts++;
+      out.alerts.push({ side, fresh: fr.fresh, text, tg });
+    } else {
+      log(`[skip ${side}]\n${text}`);
+    }
+  }
+  return out;
+}
+
+// ---------- loop ----------
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function withTimeout(p, ms) {
+  let t;
+  return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`tick timeout ${ms} ms`)), ms); })])
+    .finally(() => clearTimeout(t));
+}
+
+export async function main(argv = process.argv.slice(2), env = process.env) {
+  const cfg = loadConfig(env);
+  const once = argv.includes('--once');
+  const state = await loadState(cfg.statePath);
+  const start = Date.now();
+  console.log(`zec-scanner start ${fmtBkk(start, true)} (UTC+7) once=${once} dry=${cfg.dryRun} key=${cfg.ironflowKey ? 'yes' : 'no'} tg=${cfg.tgToken && cfg.tgChatId ? 'yes' : 'no'}`);
+  for (let round = 1; ; round++) {
+    const now = Date.now();
+    try {
+      const r = await withTimeout(runTick({ cfg, state, nowMs: now }), cfg.tickTimeoutSec * 1000);
+      const g = r.gate;
+      console.log(`#${round} ${fmtBkk(now)} px=${g.priceNow ?? '—'} move=${g.movePct.toFixed(2)}% vol x${g.volRatio.toFixed(1)} gate=${g.open ? 'OPEN' : 'closed'} (${g.reason})` +
+        (r.ironflowCalled ? ` ironflow=${r.ironflow.ok ? 'ok' : 'fail ' + r.ironflow.status} +${r.added} credits=${state.ironflow.remaining ?? '?'}` : '') +
+        (r.alerts.length ? ` ALERTS=${r.alerts.map((a) => a.side).join(',')}` : ''));
+    } catch (e) {
+      console.log(`#${round} tick error: ${e?.message || e}`);
+    }
+    try { await saveState(cfg.statePath, state); } catch (e) { console.log(`state save failed: ${e?.message || e}`); }
+    if (once) break;
+    const next = start + round * cfg.pollIntervalSec * 1000;
+    if (next - start >= cfg.runDurationSec * 1000) break;
+    const wait = next - Date.now();
+    if (wait > 0) await sleep(wait);
+  }
+  console.log(`zec-scanner done: ticks=${state.stats.ticks} ironflowCalls=${state.stats.ironflowCalls} alerts=${state.stats.alerts}`);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((e) => { console.error(e); process.exit(1); });
+}
