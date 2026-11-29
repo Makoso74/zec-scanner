@@ -9,13 +9,19 @@
 //   2. Ironflow REST: ZEC-PERP liquidations for the last LOOKBACK_MIN.
 //   3. Fan detection per side in a sliding 5-min window (USD volume + unique addresses).
 //   4. One Telegram alert per episode; long fans carry the freshness verdict.
+//   5. Taker flow for an alert that is sent, last WINDOW_MIN minutes:
+//      free Hyperliquid WebSocket trade tape (aggressor buys minus sells per taker);
+//      only when that delta is big in the alert's direction, one Ironflow SQL call
+//      (10 credits) replaces it with the exact open-minus-close per wallet.
 
 import { readFile, writeFile, rename } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 
 const MIN = 60_000;
 const HL_URL = 'https://api.hyperliquid.xyz/info';
+const HL_WS_URL = 'wss://api.hyperliquid.xyz/ws';
 const IRONFLOW_URL = 'https://api.ironflow.sh/v1/liquidations';
+const IRONFLOW_SQL_URL = 'https://api.ironflow.sh/v1/query';
 const USER_AGENT = 'zec-scanner/1.0 (personal GitHub Actions bot)';
 
 // ---------- config ----------
@@ -41,7 +47,7 @@ export function loadConfig(env = process.env) {
     gateVolRatio: num('GATE_VOL_RATIO', 0), // e.g. 3 = last-5m avg volume x3 vs previous 10 min; 0 = off (costs credits)
     heartbeatIronflowMin: num('HEARTBEAT_IRONFLOW_MIN', 60), // 0 = off
     ironflowMinGapSec: num('IRONFLOW_MIN_GAP_SEC', 180), // min pause between Ironflow calls
-    ironflowDailyBudget: num('IRONFLOW_DAILY_BUDGET', 90), // own cap, rolling 24 h (free key: 100/day, 3000/month)
+    ironflowDailyBudget: num('IRONFLOW_DAILY_BUDGET', 90), // own cap on liquidation calls, rolling 24 h (free key: 1000 credits/day, 3000/month)
     lookbackMin: num('LOOKBACK_MIN', 25),
     windowMin: num('WINDOW_MIN', 5),
     minLiqUsd: num('MIN_LIQ_USD', 50_000),
@@ -56,6 +62,11 @@ export function loadConfig(env = process.env) {
     errorBackoffMin: num('IRONFLOW_ERROR_BACKOFF_MIN', 3),
     maxPages: num('IRONFLOW_MAX_PAGES', 3),
     notifyShorts: flag('NOTIFY_SHORTS', true),
+    takerFlow: flag('TAKER_FLOW', true), // taker-flow lines in sent alerts (free trade stream; SQL = 10 credits only past TAKER_IRONFLOW_MIN_ZEC)
+    takerTopMinZec: num('TAKER_TOP_MIN_ZEC', 5), // wallet net >= this joins the top group
+    takerStrongRatio: num('TAKER_STRONG_RATIO', 0.5), // total net >= ratio x top-group net -> "сильно"
+    takerWhaleShare: num('TAKER_WHALE_SHARE', 0.35), // largest wallet > share of top-group net -> one whale
+    takerIronflowMinZec: num('TAKER_IRONFLOW_MIN_ZEC', 300), // free aggressor delta >= this in the alert's direction -> Ironflow SQL
     sendStale: flag('SEND_STALE', true), // false = stale/bounced long fans are only logged
     dryRun: flag('DRY_RUN', false),
     ironflowKey: env.IRONFLOW_API_KEY || '',
@@ -112,6 +123,14 @@ export function fmtBkk(ms, withDate = false) {
 
 const fmtUsd = (v) => (v >= 1e6 ? `$${(v / 1e6).toFixed(2)} млн` : `$${(v / 1e3).toFixed(1)}k`);
 const fmtPct = (v) => `${v >= 0 ? '+' : '−'}${Math.abs(v).toFixed(2)}%`;
+// Signed coin amount: +1 154, −1 090, +5.3, 0.
+export function fmtZec(v) {
+  const a = Math.abs(v);
+  const r = a >= 10 ? Math.round(a) : Math.round(a * 10) / 10;
+  if (r === 0) return '0';
+  const [i, d] = String(r).split('.');
+  return `${v > 0 ? '+' : '−'}${i.replace(/\B(?=(\d{3})+(?!\d))/g, ' ')}${d ? '.' + d : ''}`;
+}
 
 export function normalizeFill(r) {
   const side = sideKey(r.side);
@@ -247,17 +266,164 @@ export function formatAlert(kind, ep, ctx) {
   lines.push(`Пробой: ${fmtBkk(ep.breachMs)} · ${fmtUsd(ep.vol)} · ${ep.addrs} адресов за ${cfg.windowMin} мин`);
   lines.push(`Цена пробоя ${ep.breachPx.toFixed(2)} → сейчас ${priceNow ? priceNow.toFixed(2) : '—'} (${fmtPct(shift)})`);
   lines.push(`Прошло после ликвидаций: ${ageMin.toFixed(1)} мин`);
+  if (ctx.flow) lines.push(...formatTakerFlow(ctx.flow, cfg));
   const cr = credits?.remaining;
   lines.push(`Ironflow: ${cr == null ? 'остаток неизвестен' : `осталось ${cr}${credits.limit ? `/${credits.limit}` : ''} кредитов`}`);
   lines.push(`🕒 ${fmtBkk(nowMs, true)} (UTC+7)`);
   return lines.join('\n');
 }
 
+// ---------- taker flow ----------
+// Short fan (price squeezed up) -> long opens; long fan -> short opens.
+const flowDir = (kind) => (kind === 'short' ? 'Long' : 'Short');
+
+// One SQL statement, one result row. Per taker wallet in [fromMs, toMs):
+// net = size of 'Open <Dir>' minus size of 'Close <Dir>' (flips and liquidation fills excluded).
+export function takerFlowSql(cfg, kind, fromMs, toMs) {
+  const d = flowDir(kind);
+  const top = Number(cfg.takerTopMinZec);
+  return `WITH w AS (SELECT address, sumIf(size, direction = 'Open ${d}') - sumIf(size, direction = 'Close ${d}') AS net ` +
+    `FROM hl.fills WHERE market = '${cfg.market}' AND ts >= fromUnixTimestamp64Milli(toInt64(${Math.floor(fromMs)})) ` +
+    `AND ts < fromUnixTimestamp64Milli(toInt64(${Math.floor(toMs)})) AND is_taker AND NOT is_liquidation GROUP BY address) ` +
+    `SELECT countIf(net != 0) AS wallets, sum(net) AS total, countIf(net >= ${top}) AS top_n, ` +
+    `sumIf(net, net >= ${top}) AS top_net, maxIf(net, net >= ${top}) AS top_max, sumIf(net, net < ${top}) AS rest_net FROM w`;
+}
+
+// Ironflow /v1/query answer -> {wallets,total,topN,topNet,topMax,restNet} or null.
+export function parseTakerFlow(j) {
+  const cols = (j?.columns || []).map((c) => c.name);
+  const row = j?.rows?.[0];
+  if (!row || !cols.length) return null;
+  const v = (name) => Number(row[cols.indexOf(name)]);
+  const f = { wallets: v('wallets'), total: v('total'), topN: v('top_n'), topNet: v('top_net'), topMax: v('top_max'), restNet: v('rest_net') };
+  return Object.values(f).every(Number.isFinite) ? f : null;
+}
+
+export function formatTakerFlow(f, cfg) {
+  if (f.mode === 'agg') {
+    const parts = [`Тейкеры ${cfg.windowMin} мин (покупки−продажи, не открытия): ${fmtZec(f.delta)} ZEC`, `${f.takers} кош.`];
+    if (f.topShare != null) parts.push(`крупнейший ${(f.topShare * 100).toFixed(1)}%${f.topShare > cfg.takerWhaleShare ? ' (держится на одном ките)' : ''}`);
+    if (!f.complete) parts.push(`неполное окно: ${f.coveredMin.toFixed(1)} из ${cfg.windowMin} мин`);
+    return [parts.join(' · ')];
+  }
+  const head = `Тейкеры ${cfg.windowMin} мин (${f.kind === 'short' ? 'лонги' : 'шорты'}, откр.−закр.)`;
+  if (!f.wallets) return [`${head}: чистых открытий/закрытий нет`];
+  const top = f.topN > 0
+    ? `${f.topN} кош. ${fmtZec(f.topNet)} / остальные ${fmtZec(f.restNet)}`
+    : `кошельков ≥ +${cfg.takerTopMinZec} ZEC нет`;
+  const mark = f.total <= 0 ? 'нет притока'
+    : f.topN > 0 && f.total >= cfg.takerStrongRatio * f.topNet ? 'сильно' : 'слабо';
+  const lines = [`${head}: ${fmtZec(f.total)} ZEC (${mark}) · ${top}`];
+  if (f.topN > 0 && f.topNet > 0) {
+    const share = f.topMax / f.topNet;
+    lines.push(`Крупнейший кошелёк: ${(share * 100).toFixed(1)}% нетто группы${share > cfg.takerWhaleShare ? ' · держится на одном ките' : ''}`);
+  }
+  return lines;
+}
+
+// Never throws: any failure -> null, the alert goes out without these lines.
+export async function fetchTakerFlow(fetchFn, cfg, ifs, kind, nowMs, log = console.log) {
+  if (!/^[A-Za-z0-9:_\-\/]+$/.test(cfg.market)) return null;
+  if (ifs.remaining != null && ifs.remaining <= cfg.lowCredits + 10) { log(`taker flow skipped: credits ${ifs.remaining}`); return null; }
+  try {
+    const j = await postJson(fetchFn, IRONFLOW_SQL_URL, { sql: takerFlowSql(cfg, kind, nowMs - cfg.windowMin * MIN, nowMs) }, 10_000, ironflowAuth(cfg));
+    if (j.credits?.daily) { ifs.remaining = j.credits.daily.remaining; ifs.limit = j.credits.daily.limit; }
+    const f = parseTakerFlow(j);
+    if (!f) { log('taker flow: unexpected answer'); return null; }
+    return { ...f, kind, mode: 'exact' };
+  } catch (e) {
+    log(`taker flow failed: ${e?.message || e}`);
+    return null;
+  }
+}
+
+// ---------- free trade tape (Hyperliquid WebSocket "trades") ----------
+// WsTrade: side B = buyer crossed (taker), A = seller crossed; users = [buyer, seller].
+export function createTape() { return { trades: new Map(), connectedMs: null }; }
+
+export function tapeAdd(tape, rows, nowMs, keepMs) {
+  for (const t of rows || []) {
+    const ts = Number(t.time), sz = Number(t.sz);
+    if (!Number.isFinite(ts) || !Number.isFinite(sz) || (t.side !== 'B' && t.side !== 'A') || !Array.isArray(t.users)) continue;
+    const taker = String(t.side === 'B' ? t.users[0] : t.users[1]).toLowerCase();
+    tape.trades.set(`${ts}|${t.tid}`, { ts, d: t.side === 'B' ? sz : -sz, taker });
+  }
+  for (const [k, t] of tape.trades) if (t.ts < nowMs - keepMs) tape.trades.delete(k);
+}
+
+// Aggressor delta in [fromMs, toMs) since the stream (re)connected; null when it is down.
+export function aggressorFlow(tape, fromMs, toMs, excludeAddrs = new Set()) {
+  if (tape?.connectedMs == null || tape.connectedMs >= toMs) return null;
+  const start = Math.max(fromMs, tape.connectedMs);
+  const net = new Map();
+  for (const t of tape.trades.values()) {
+    if (t.ts < start || t.ts >= toMs || excludeAddrs.has(t.taker)) continue;
+    net.set(t.taker, (net.get(t.taker) || 0) + t.d);
+  }
+  let delta = 0;
+  for (const v of net.values()) delta += v;
+  const same = [...net.values()].filter((v) => v * delta > 0).map(Math.abs);
+  const sameSum = same.reduce((a, b) => a + b, 0);
+  return {
+    mode: 'agg', delta, takers: net.size,
+    topShare: sameSum > 0 ? Math.max(...same) / sameSum : null,
+    complete: start === fromMs, coveredMin: (toMs - start) / MIN,
+  };
+}
+
+// Free layer first; Ironflow SQL only for a big delta in the alert's direction. Never throws.
+export async function takerFlow({ fetchFn, cfg, ifs, tape, kind, nowMs, fills, log }) {
+  if (!cfg.takerFlow || !tape) return null;
+  try {
+    const fromMs = nowMs - cfg.windowMin * MIN;
+    const liquidated = new Set(fills.filter((f) => f.ts >= fromMs && f.ts < nowMs).map((f) => f.addr));
+    const agg = aggressorFlow(tape, fromMs, nowMs, liquidated);
+    if (!agg) { log('taker flow: trade stream down'); return null; }
+    log(`taker flow ${kind}: aggressor delta ${agg.delta.toFixed(2)} ZEC, ${agg.takers} takers, covered ${agg.coveredMin.toFixed(1)} min`);
+    const dirDelta = kind === 'short' ? agg.delta : -agg.delta;
+    if (dirDelta >= cfg.takerIronflowMinZec) return (await fetchTakerFlow(fetchFn, cfg, ifs, kind, nowMs, log)) || agg;
+    return agg;
+  } catch (e) {
+    log(`taker flow failed: ${e?.message || e}`);
+    return null;
+  }
+}
+
+// Keeps a live WebSocket subscription; reconnects after 5 s. Window counts only from the last connect.
+export function startTape(cfg, log = console.log, WS = globalThis.WebSocket) {
+  const tape = createTape();
+  if (typeof WS !== 'function') { log('trade tape: no WebSocket in this Node'); return { tape, close() {} }; }
+  const keepMs = (cfg.windowMin + 1) * MIN;
+  let ws = null, ping = null, retry = null, closed = false;
+  const connect = () => {
+    ws = new WS(HL_WS_URL);
+    ws.onopen = () => {
+      ws.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'trades', coin: cfg.coin } }));
+      ping = setInterval(() => { try { ws.send(JSON.stringify({ method: 'ping' })); } catch {} }, 30_000);
+    };
+    ws.onmessage = (e) => {
+      let m; try { m = JSON.parse(e.data); } catch { return; }
+      if (m.channel === 'subscriptionResponse') tape.connectedMs = Date.now();
+      else if (m.channel === 'trades' && tape.connectedMs != null) tapeAdd(tape, m.data, Date.now(), keepMs);
+    };
+    ws.onerror = () => {};
+    ws.onclose = () => {
+      tape.connectedMs = null;
+      clearInterval(ping);
+      if (!closed) { log('trade tape: disconnected, retry in 5 s'); retry = setTimeout(connect, 5_000); }
+    };
+  };
+  connect();
+  return { tape, close() { closed = true; clearTimeout(retry); clearInterval(ping); try { ws?.close(); } catch {} } };
+}
+
 // ---------- network ----------
-async function postJson(fetchFn, url, body, timeoutMs) {
+const ironflowAuth = (cfg) => (cfg.ironflowKey ? { authorization: `Bearer ${cfg.ironflowKey}` } : {});
+
+async function postJson(fetchFn, url, body, timeoutMs, extraHeaders = {}) {
   const r = await fetchFn(url, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'user-agent': USER_AGENT },
+    headers: { 'content-type': 'application/json', 'user-agent': USER_AGENT, ...extraHeaders },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(timeoutMs),
   });
@@ -275,8 +441,7 @@ export async function fetchCandles(fetchFn, cfg, nowMs) {
 // Returns {ok, rows, credits, status}. Never throws.
 export async function fetchIronflow(fetchFn, cfg, nowMs) {
   const from = nowMs - cfg.lookbackMin * MIN;
-  const headers = { accept: 'application/json', 'user-agent': USER_AGENT };
-  if (cfg.ironflowKey) headers.authorization = `Bearer ${cfg.ironflowKey}`;
+  const headers = { accept: 'application/json', 'user-agent': USER_AGENT, ...ironflowAuth(cfg) };
   const rows = [];
   let cursor = null;
   let credits = null;
@@ -323,7 +488,7 @@ export async function sendTelegram(fetchFn, cfg, text, log = console.log) {
 }
 
 // ---------- one tick ----------
-export async function runTick({ cfg, state, fetchFn = fetch, nowMs = Date.now(), log = console.log }) {
+export async function runTick({ cfg, state, fetchFn = fetch, nowMs = Date.now(), log = console.log, tape = null }) {
   const out = { gate: null, ironflowCalled: false, ironflow: null, alerts: [], added: 0 };
   state.stats.ticks++;
 
@@ -403,7 +568,8 @@ export async function runTick({ cfg, state, fetchFn = fetch, nowMs = Date.now(),
     let send = true;
     if (side === 'short' && !cfg.notifyShorts) send = false;
     if (side === 'long' && !fr.fresh && !cfg.sendStale) send = false;
-    const text = formatAlert(side, ep, { priceNow, cfg, credits: { remaining: ifs.remaining, limit: ifs.limit }, nowMs });
+    const flow = send ? await takerFlow({ fetchFn, cfg, ifs, tape, kind: side, nowMs, fills: state.fills, log }) : null;
+    const text = formatAlert(side, ep, { priceNow, cfg, credits: { remaining: ifs.remaining, limit: ifs.limit }, nowMs, flow });
     if (send) {
       const tg = await sendTelegram(fetchFn, cfg, text, log);
       state.stats.alerts++;
@@ -427,13 +593,14 @@ function withTimeout(p, ms) {
 export async function main(argv = process.argv.slice(2), env = process.env) {
   const cfg = loadConfig(env);
   const once = argv.includes('--once');
+  const feed = cfg.takerFlow && !once ? startTape(cfg) : null; // --once has no 5-min history
   const state = await loadState(cfg.statePath);
   const start = Date.now();
   console.log(`zec-scanner start ${fmtBkk(start, true)} (UTC+7) once=${once} dry=${cfg.dryRun} key=${cfg.ironflowKey ? 'yes' : 'no'} tg=${cfg.tgToken && cfg.tgChatId ? 'yes' : 'no'}`);
   for (let round = 1; ; round++) {
     const now = Date.now();
     try {
-      const r = await withTimeout(runTick({ cfg, state, nowMs: now }), cfg.tickTimeoutSec * 1000);
+      const r = await withTimeout(runTick({ cfg, state, nowMs: now, tape: feed?.tape }), cfg.tickTimeoutSec * 1000);
       const g = r.gate;
       console.log(`#${round} ${fmtBkk(now)} px=${g.priceNow ?? '—'} move=${g.movePct.toFixed(2)}% vol x${g.volRatio.toFixed(1)} gate=${g.open ? 'OPEN' : 'closed'} (${g.reason})` +
         (r.ironflowCalled ? ` ironflow=${r.ironflow.ok ? 'ok' : 'fail ' + r.ironflow.status} +${r.added} credits=${state.ironflow.remaining ?? '?'}` : '') +
@@ -448,6 +615,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     const wait = next - Date.now();
     if (wait > 0) await sleep(wait);
   }
+  feed?.close();
   console.log(`zec-scanner done: ticks=${state.stats.ticks} ironflowCalls=${state.stats.ironflowCalls} alerts=${state.stats.alerts}`);
 }
 
