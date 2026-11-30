@@ -13,6 +13,9 @@
 //      free Hyperliquid WebSocket trade tape (aggressor buys minus sells per taker);
 //      only when that delta is big in the alert's direction, one Ironflow SQL call
 //      (10 credits) replaces it with the exact open-minus-close per wallet.
+//   6. Short fan -> exit watch: at the end of EXIT_WATCH_MIN (on the first tick past it,
+//      lag <= one tick) one verdict message: long exit confirmed only when takers cut longs;
+//      longs added under the high -> continuation; near zero -> not confirmed.
 
 import { readFile, writeFile, rename } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
@@ -56,6 +59,8 @@ export function loadConfig(env = process.env) {
     maxBouncePct: num('MAX_BOUNCE_PCT', 0.7),
     episodeCooldownMin: num('EPISODE_COOLDOWN_MIN', 20),
     exitWatchMin: num('EXIT_WATCH_MIN', 60),
+    exitVerdict: flag('EXIT_VERDICT', true), // verdict message at the end of the exit watch
+    exitNeutralZec: num('EXIT_NEUTRAL_ZEC', 50), // |taker net| below this -> "нейтрально"
     lowCredits: num('IRONFLOW_LOW_CREDITS', 10),
     lowCreditsBackoffMin: num('IRONFLOW_LOW_BACKOFF_MIN', 60),
     rateLimitBackoffMin: num('IRONFLOW_429_BACKOFF_MIN', 15),
@@ -83,6 +88,7 @@ export function emptyState() {
     fills: [], // deduped liquidation fills {k, ts, side, px, sz, usd, addr}
     episodes: { long: null, short: null },
     lastEpisodeEnd: { long: 0, short: 0 },
+    exitWatch: null, // {breachMs, breachPx, untilMs} after a sent short-fan alert
     ironflow: { lastCallMs: 0, backoffUntilMs: 0, remaining: null, limit: null, lastError: '', calls: [] },
     stats: { ticks: 0, ironflowCalls: 0, alerts: 0 },
   };
@@ -261,7 +267,7 @@ export function formatAlert(kind, ep, ctx) {
     if (fr.bounced) lines.push(`Статус: ⛔ УШЛА ВВЕРХ (${fmtPct(fr.shiftPct)} > ${cfg.maxBouncePct}%)`);
   } else {
     lines.push('🟢 ZEC · веер ликвидаций ШОРТОВ (Hyperliquid)');
-    lines.push(`Внимание: окно наблюдения за выходом из лонгов до ${fmtBkk(ep.breachMs + cfg.exitWatchMin * MIN).slice(0, 5)} (${cfg.exitWatchMin} мин)`);
+    lines.push(`Внимание: окно наблюдения за выходом из лонгов до ${fmtBkk(ep.breachMs + cfg.exitWatchMin * MIN).slice(0, 5)} (${cfg.exitWatchMin} мин)${cfg.exitVerdict ? ', итог придёт в конце окна' : ''}`);
   }
   lines.push(`Пробой: ${fmtBkk(ep.breachMs)} · ${fmtUsd(ep.vol)} · ${ep.addrs} адресов за ${cfg.windowMin} мин`);
   lines.push(`Цена пробоя ${ep.breachPx.toFixed(2)} → сейчас ${priceNow ? priceNow.toFixed(2) : '—'} (${fmtPct(shift)})`);
@@ -372,7 +378,8 @@ export function aggressorFlow(tape, fromMs, toMs, excludeAddrs = new Set()) {
 }
 
 // Free layer first; Ironflow SQL only for a big delta in the alert's direction. Never throws.
-export async function takerFlow({ fetchFn, cfg, ifs, tape, kind, nowMs, fills, log }) {
+// anySign: the exit verdict needs the exact numbers for a big delta of either sign.
+export async function takerFlow({ fetchFn, cfg, ifs, tape, kind, nowMs, fills, log, anySign = false }) {
   if (!cfg.takerFlow || !tape) return null;
   try {
     const fromMs = nowMs - cfg.windowMin * MIN;
@@ -381,7 +388,7 @@ export async function takerFlow({ fetchFn, cfg, ifs, tape, kind, nowMs, fills, l
     if (!agg) { log('taker flow: trade stream down'); return null; }
     log(`taker flow ${kind}: aggressor delta ${agg.delta.toFixed(2)} ZEC, ${agg.takers} takers, covered ${agg.coveredMin.toFixed(1)} min`);
     const dirDelta = kind === 'short' ? agg.delta : -agg.delta;
-    if (dirDelta >= cfg.takerIronflowMinZec) return (await fetchTakerFlow(fetchFn, cfg, ifs, kind, nowMs, log)) || agg;
+    if ((anySign ? Math.abs(dirDelta) : dirDelta) >= cfg.takerIronflowMinZec) return (await fetchTakerFlow(fetchFn, cfg, ifs, kind, nowMs, log)) || agg;
     return agg;
   } catch (e) {
     log(`taker flow failed: ${e?.message || e}`);
@@ -417,6 +424,73 @@ export function startTape(cfg, log = console.log, WS = globalThis.WebSocket) {
   return { tape, close() { closed = true; clearTimeout(retry); clearInterval(ping); try { ws?.close(); } catch {} } };
 }
 
+// ---------- exit watch verdict ----------
+// Taker net for longs: exact open−close (Ironflow) or free aggressor delta.
+const flowNet = (f) => (f ? (f.mode === 'agg' ? f.delta : f.total) : null);
+
+// Candles from the breach to the end of the watch -> peak before the last window and its high.
+export function watchHighs(candles, w, cfg) {
+  const lastFrom = w.untilMs - cfg.windowMin * MIN;
+  const rows = (candles || []).map((c) => ({ t: +c.t, h: +c.h, c: +c.c })).filter((c) => Number.isFinite(c.h) && c.t >= w.breachMs - MIN).sort((a, b) => a.t - b.t);
+  const before = rows.filter((c) => c.t < lastFrom).map((c) => c.h);
+  const last = rows.filter((c) => c.t >= lastFrom).map((c) => c.h);
+  if (!before.length || !last.length) return null;
+  const peak = Math.max(...before), lastHigh = Math.max(...last);
+  return { peak, lastHigh, renewed: lastHigh > peak, close: rows.at(-1).c };
+}
+
+// 'exit' only when takers cut longs; adding longs is continuation, whatever the high did.
+export function exitVerdictKind(net, hi, cfg) {
+  if (net == null) return 'nodata';
+  if (net <= -cfg.exitNeutralZec) return 'exit';
+  if (net >= cfg.exitNeutralZec) return hi && !hi.renewed ? 'cont_under_high' : 'cont';
+  return 'neutral';
+}
+
+const VERDICT_TEXT = {
+  exit: '🔴 выход из лонгов подтверждён: тейкеры закрывают лонги',
+  cont_under_high: '🟢 продолжение: лонги добирают после стопов шортов (максимум пока не обновлён)',
+  cont: '🟢 продолжение: лонги добирают, максимум обновлён',
+  neutral: '⚪ нейтрально: выход не подтверждён',
+  nodata: '⚪ не подтверждено: нет данных тейкеров',
+};
+
+export function formatExitVerdict(w, ctx) {
+  const { cfg, flow, hi, priceNow, nowMs, credits } = ctx;
+  const kind = exitVerdictKind(flowNet(flow), hi, cfg);
+  const lines = [`ZEC · итог окна после веера шортов ${fmtBkk(w.breachMs).slice(0, 5)}–${fmtBkk(w.untilMs).slice(0, 5)}`, `Итог: ${VERDICT_TEXT[kind]}`];
+  if (hi) lines.push(`Максимум после пробоя ${hi.peak.toFixed(2)} · за последние ${cfg.windowMin} мин ${hi.lastHigh.toFixed(2)} (${hi.renewed ? 'обновлён' : 'не обновлён'})`);
+  const shift = priceNow ? ((priceNow - w.breachPx) / w.breachPx) * 100 : 0;
+  lines.push(`Цена пробоя ${w.breachPx.toFixed(2)} → сейчас ${priceNow ? priceNow.toFixed(2) : '—'} (${fmtPct(shift)})`);
+  if (flow) lines.push(...formatTakerFlow(flow, cfg));
+  lines.push('Это фьючерсные позиции, не вывод монет с биржи.');
+  if (flow?.mode === 'exact') { const cr = credits?.remaining; if (cr != null) lines.push(`Ironflow: осталось ${cr}${credits.limit ? `/${credits.limit}` : ''} кредитов`); }
+  lines.push(`🕒 ${fmtBkk(nowMs, true)} (UTC+7)`);
+  return { kind, text: lines.join('\n') };
+}
+
+// Called every tick before the gate; acts once, on the first tick past untilMs. Never throws.
+export async function checkExitWatch({ cfg, state, fetchFn, nowMs, tape, log }) {
+  const w = state.exitWatch;
+  if (!w || nowMs < w.untilMs) return null;
+  state.exitWatch = null;
+  const lagMin = (nowMs - w.untilMs) / MIN;
+  if (lagMin > cfg.windowMin) { log(`exit watch ${fmtBkk(w.untilMs)} missed by ${lagMin.toFixed(1)} min, no verdict`); return null; }
+  try {
+    let hi = null;
+    try { hi = watchHighs(await fetchCandles(fetchFn, cfg, nowMs, w.breachMs - MIN), w, cfg); }
+    catch (e) { log(`exit watch candles failed: ${e?.message || e}`); }
+    const flow = await takerFlow({ fetchFn, cfg, ifs: state.ironflow, tape, kind: 'short', nowMs, fills: state.fills, log, anySign: true });
+    const ifs = state.ironflow;
+    const v = formatExitVerdict(w, { cfg, flow, hi, priceNow: hi?.close ?? null, nowMs, credits: { remaining: ifs.remaining, limit: ifs.limit } });
+    const tg = await sendTelegram(fetchFn, cfg, v.text, log);
+    return { ...v, tg };
+  } catch (e) {
+    log(`exit watch failed: ${e?.message || e}`);
+    return null;
+  }
+}
+
 // ---------- network ----------
 const ironflowAuth = (cfg) => (cfg.ironflowKey ? { authorization: `Bearer ${cfg.ironflowKey}` } : {});
 
@@ -431,10 +505,10 @@ async function postJson(fetchFn, url, body, timeoutMs, extraHeaders = {}) {
   return r.json();
 }
 
-export async function fetchCandles(fetchFn, cfg, nowMs) {
+export async function fetchCandles(fetchFn, cfg, nowMs, fromMs = nowMs - 15 * MIN) {
   return postJson(fetchFn, HL_URL, {
     type: 'candleSnapshot',
-    req: { coin: cfg.coin, interval: '1m', startTime: nowMs - 15 * MIN, endTime: nowMs },
+    req: { coin: cfg.coin, interval: '1m', startTime: fromMs, endTime: nowMs },
   }, 10_000);
 }
 
@@ -489,8 +563,9 @@ export async function sendTelegram(fetchFn, cfg, text, log = console.log) {
 
 // ---------- one tick ----------
 export async function runTick({ cfg, state, fetchFn = fetch, nowMs = Date.now(), log = console.log, tape = null }) {
-  const out = { gate: null, ironflowCalled: false, ironflow: null, alerts: [], added: 0 };
+  const out = { gate: null, ironflowCalled: false, ironflow: null, alerts: [], added: 0, verdict: null };
   state.stats.ticks++;
+  if (cfg.exitVerdict) out.verdict = await checkExitWatch({ cfg, state, fetchFn, nowMs, tape, log });
 
   let candles = [];
   try { candles = await fetchCandles(fetchFn, cfg, nowMs); }
@@ -574,6 +649,7 @@ export async function runTick({ cfg, state, fetchFn = fetch, nowMs = Date.now(),
       const tg = await sendTelegram(fetchFn, cfg, text, log);
       state.stats.alerts++;
       out.alerts.push({ side, fresh: fr.fresh, text, tg });
+      if (side === 'short' && cfg.exitVerdict) state.exitWatch = { breachMs: ep.breachMs, breachPx: ep.breachPx, untilMs: ep.breachMs + cfg.exitWatchMin * MIN };
     } else {
       log(`[skip ${side}]\n${text}`);
     }
@@ -604,7 +680,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       const g = r.gate;
       console.log(`#${round} ${fmtBkk(now)} px=${g.priceNow ?? '—'} move=${g.movePct.toFixed(2)}% vol x${g.volRatio.toFixed(1)} gate=${g.open ? 'OPEN' : 'closed'} (${g.reason})` +
         (r.ironflowCalled ? ` ironflow=${r.ironflow.ok ? 'ok' : 'fail ' + r.ironflow.status} +${r.added} credits=${state.ironflow.remaining ?? '?'}` : '') +
-        (r.alerts.length ? ` ALERTS=${r.alerts.map((a) => a.side).join(',')}` : ''));
+        (r.alerts.length ? ` ALERTS=${r.alerts.map((a) => a.side).join(',')}` : '') +
+        (r.verdict ? ` EXIT_VERDICT=${r.verdict.kind}` : ''));
     } catch (e) {
       console.log(`#${round} tick error: ${e?.message || e}`);
     }
