@@ -425,13 +425,12 @@ export function startTape(cfg, log = console.log, WS = globalThis.WebSocket) {
 }
 
 // ---------- exit watch verdict ----------
-// Taker net for longs: exact open−close (Ironflow) or free aggressor delta.
-const flowNet = (f) => (f ? (f.mode === 'agg' ? f.delta : f.total) : null);
-
-// Candles from the breach to the end of the watch -> peak before the last window and its high.
+// Only CLOSED 1m candles inside the watch (t >= breach, t + 1 min <= end) -> peak before
+// the last window, high of the last window. Not enough candles -> null ("нет данных").
 export function watchHighs(candles, w, cfg) {
   const lastFrom = w.untilMs - cfg.windowMin * MIN;
-  const rows = (candles || []).map((c) => ({ t: +c.t, h: +c.h, c: +c.c })).filter((c) => Number.isFinite(c.h) && c.t >= w.breachMs - MIN).sort((a, b) => a.t - b.t);
+  const rows = (candles || []).map((c) => ({ t: +c.t, h: +c.h, c: +c.c }))
+    .filter((c) => Number.isFinite(c.h) && Number.isFinite(c.c) && c.t >= w.breachMs && c.t + MIN <= w.untilMs).sort((a, b) => a.t - b.t);
   const before = rows.filter((c) => c.t < lastFrom).map((c) => c.h);
   const last = rows.filter((c) => c.t >= lastFrom).map((c) => c.h);
   if (!before.length || !last.length) return null;
@@ -439,27 +438,33 @@ export function watchHighs(candles, w, cfg) {
   return { peak, lastHigh, renewed: lastHigh > peak, close: rows.at(-1).c };
 }
 
-// 'exit' only when takers cut longs; adding longs is continuation, whatever the high did.
-export function exitVerdictKind(net, hi, cfg) {
-  if (net == null) return 'nodata';
-  if (net <= -cfg.exitNeutralZec) return 'exit';
-  if (net >= cfg.exitNeutralZec) return hi && !hi.renewed ? 'cont_under_high' : 'cont';
+// "подтверждён" only from exact Ironflow open−close of longs; the free aggressor delta
+// (buys−sells) gives only "вероятный". The high is reported separately, never inferred.
+export function exitVerdictKind(flow, cfg) {
+  if (!flow) return 'nodata';
+  const exact = flow.mode === 'exact';
+  const net = exact ? flow.total : flow.delta;
+  if (net <= -cfg.exitNeutralZec) return exact ? 'exit' : 'exit_likely';
+  if (net >= cfg.exitNeutralZec) return exact ? 'cont' : 'cont_likely';
   return 'neutral';
 }
 
 const VERDICT_TEXT = {
   exit: '🔴 выход из лонгов подтверждён: тейкеры закрывают лонги',
-  cont_under_high: '🟢 продолжение: лонги добирают после стопов шортов (максимум пока не обновлён)',
-  cont: '🟢 продолжение: лонги добирают, максимум обновлён',
+  exit_likely: '🟠 вероятный выход (перевес продаж, не подтверждено исполнениями)',
+  cont: '🟢 продолжение: лонги добирают после стопов шортов',
+  cont_likely: '🟡 вероятное продолжение (перевес покупок, не подтверждено исполнениями)',
   neutral: '⚪ нейтрально: выход не подтверждён',
   nodata: '⚪ не подтверждено: нет данных тейкеров',
 };
+const highNote = (hi) => (hi ? (hi.renewed ? 'максимум обновлён' : 'максимум пока не обновлён') : 'максимум: нет данных');
 
 export function formatExitVerdict(w, ctx) {
   const { cfg, flow, hi, priceNow, nowMs, credits } = ctx;
-  const kind = exitVerdictKind(flowNet(flow), hi, cfg);
-  const lines = [`ZEC · итог окна после веера шортов ${fmtBkk(w.breachMs).slice(0, 5)}–${fmtBkk(w.untilMs).slice(0, 5)}`, `Итог: ${VERDICT_TEXT[kind]}`];
-  if (hi) lines.push(`Максимум после пробоя ${hi.peak.toFixed(2)} · за последние ${cfg.windowMin} мин ${hi.lastHigh.toFixed(2)} (${hi.renewed ? 'обновлён' : 'не обновлён'})`);
+  const kind = exitVerdictKind(flow, cfg);
+  const lines = [`ZEC · итог окна после веера шортов ${fmtBkk(w.breachMs).slice(0, 5)}–${fmtBkk(w.untilMs).slice(0, 5)}`,
+    `Итог: ${VERDICT_TEXT[kind]}${kind === 'cont' || kind === 'cont_likely' ? ` · ${highNote(hi)}` : ''}`];
+  lines.push(hi ? `Максимум после пробоя ${hi.peak.toFixed(2)} · за последние ${cfg.windowMin} мин ${hi.lastHigh.toFixed(2)} (${hi.renewed ? 'обновлён' : 'не обновлён'})` : 'Максимум: нет данных');
   const shift = priceNow ? ((priceNow - w.breachPx) / w.breachPx) * 100 : 0;
   lines.push(`Цена пробоя ${w.breachPx.toFixed(2)} → сейчас ${priceNow ? priceNow.toFixed(2) : '—'} (${fmtPct(shift)})`);
   if (flow) lines.push(...formatTakerFlow(flow, cfg));
