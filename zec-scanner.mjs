@@ -328,6 +328,7 @@ export function formatTakerFlow(f, cfg) {
 }
 
 // Never throws: any failure -> null, the alert goes out without these lines.
+// nowMs = end of the counted window (the watch end for the exit verdict).
 export async function fetchTakerFlow(fetchFn, cfg, ifs, kind, nowMs, log = console.log) {
   if (!/^[A-Za-z0-9:_\-\/]+$/.test(cfg.market)) return null;
   if (ifs.remaining != null && ifs.remaining <= cfg.lowCredits + 10) { log(`taker flow skipped: credits ${ifs.remaining}`); return null; }
@@ -379,16 +380,18 @@ export function aggressorFlow(tape, fromMs, toMs, excludeAddrs = new Set()) {
 
 // Free layer first; Ironflow SQL only for a big delta in the alert's direction. Never throws.
 // anySign: the exit verdict needs the exact numbers for a big delta of either sign.
-export async function takerFlow({ fetchFn, cfg, ifs, tape, kind, nowMs, fills, log, anySign = false }) {
+// toMs: window end (default now); the exit verdict passes the watch end so a late check
+// counts exactly [end − WINDOW_MIN, end) in both the tape and the SQL.
+export async function takerFlow({ fetchFn, cfg, ifs, tape, kind, nowMs, toMs = nowMs, fills, log, anySign = false }) {
   if (!cfg.takerFlow || !tape) return null;
   try {
-    const fromMs = nowMs - cfg.windowMin * MIN;
-    const liquidated = new Set(fills.filter((f) => f.ts >= fromMs && f.ts < nowMs).map((f) => f.addr));
-    const agg = aggressorFlow(tape, fromMs, nowMs, liquidated);
+    const fromMs = toMs - cfg.windowMin * MIN;
+    const liquidated = new Set(fills.filter((f) => f.ts >= fromMs && f.ts < toMs).map((f) => f.addr));
+    const agg = aggressorFlow(tape, fromMs, toMs, liquidated);
     if (!agg) { log('taker flow: trade stream down'); return null; }
     log(`taker flow ${kind}: aggressor delta ${agg.delta.toFixed(2)} ZEC, ${agg.takers} takers, covered ${agg.coveredMin.toFixed(1)} min`);
     const dirDelta = kind === 'short' ? agg.delta : -agg.delta;
-    if ((anySign ? Math.abs(dirDelta) : dirDelta) >= cfg.takerIronflowMinZec) return (await fetchTakerFlow(fetchFn, cfg, ifs, kind, nowMs, log)) || agg;
+    if ((anySign ? Math.abs(dirDelta) : dirDelta) >= cfg.takerIronflowMinZec) return (await fetchTakerFlow(fetchFn, cfg, ifs, kind, toMs, log)) || agg;
     return agg;
   } catch (e) {
     log(`taker flow failed: ${e?.message || e}`);
@@ -400,7 +403,7 @@ export async function takerFlow({ fetchFn, cfg, ifs, tape, kind, nowMs, fills, l
 export function startTape(cfg, log = console.log, WS = globalThis.WebSocket) {
   const tape = createTape();
   if (typeof WS !== 'function') { log('trade tape: no WebSocket in this Node'); return { tape, close() {} }; }
-  const keepMs = (cfg.windowMin + 1) * MIN;
+  const keepMs = (2 * cfg.windowMin + 1) * MIN; // window + up to WINDOW_MIN late exit check + 1 min
   let ws = null, ping = null, retry = null, closed = false;
   const connect = () => {
     ws = new WS(HL_WS_URL);
@@ -443,6 +446,7 @@ export function watchHighs(candles, w, cfg) {
 export function exitVerdictKind(flow, cfg) {
   if (!flow) return 'nodata';
   const exact = flow.mode === 'exact';
+  if (!exact && !flow.complete) return 'incomplete'; // no "вероятный" from a partial window
   const net = exact ? flow.total : flow.delta;
   if (net <= -cfg.exitNeutralZec) return exact ? 'exit' : 'exit_likely';
   if (net >= cfg.exitNeutralZec) return exact ? 'cont' : 'cont_likely';
@@ -456,6 +460,7 @@ const VERDICT_TEXT = {
   cont_likely: '🟡 вероятное продолжение (перевес покупок, не подтверждено исполнениями)',
   neutral: '⚪ нейтрально: выход не подтверждён',
   nodata: '⚪ не подтверждено: нет данных тейкеров',
+  incomplete: '⚪ не подтверждено: неполное окно тейкеров',
 };
 const highNote = (hi) => (hi ? (hi.renewed ? 'максимум обновлён' : 'максимум пока не обновлён') : 'максимум: нет данных');
 
@@ -485,7 +490,7 @@ export async function checkExitWatch({ cfg, state, fetchFn, nowMs, tape, log }) 
     let hi = null;
     try { hi = watchHighs(await fetchCandles(fetchFn, cfg, nowMs, w.breachMs - MIN), w, cfg); }
     catch (e) { log(`exit watch candles failed: ${e?.message || e}`); }
-    const flow = await takerFlow({ fetchFn, cfg, ifs: state.ironflow, tape, kind: 'short', nowMs, fills: state.fills, log, anySign: true });
+    const flow = await takerFlow({ fetchFn, cfg, ifs: state.ironflow, tape, kind: 'short', nowMs, toMs: w.untilMs, fills: state.fills, log, anySign: true });
     const ifs = state.ironflow;
     const v = formatExitVerdict(w, { cfg, flow, hi, priceNow: hi?.close ?? null, nowMs, credits: { remaining: ifs.remaining, limit: ifs.limit } });
     const tg = await sendTelegram(fetchFn, cfg, v.text, log);
