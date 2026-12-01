@@ -107,8 +107,9 @@ export function emptyState() {
     lastFanMs: null, // breach time of the latest fan, either side
     // ShieldedScan snapshots {t: time of block h, h, x: {id: [zat|null, address-set fingerprint]}}, 24 h;
     // src: newest source block seen {h, t: its time | null, seenMs: last fetch that returned it};
-    // lastFetchMs: one snapshot fetch per tick; blockedUntil: after 429 (Retry-After)
-    exchanges: { v: EX_SCHEMA, snaps: [], names: {}, src: null, lastFetchMs: 0, blockedUntil: 0 },
+    // lastFetchMs: last stored snapshot (the 5-min step); lastAttemptMs: same-tick guard;
+    // blockedUntil: after 429 (Retry-After)
+    exchanges: { v: EX_SCHEMA, snaps: [], names: {}, src: null, lastFetchMs: 0, lastAttemptMs: 0, blockedUntil: 0 },
     ironflow: { lastCallMs: 0, backoffUntilMs: 0, remaining: null, limit: null, lastError: '', calls: [] },
     stats: { ticks: 0, ironflowCalls: 0, alerts: 0 },
   };
@@ -596,8 +597,11 @@ function retryAfterMs(v, nowMs) {
 // Compact fingerprint of a labelled address set: 8 hex of sha256 over the sorted list.
 export const addrPrint = (list) => createHash('sha256').update([...list].sort().join('\n')).digest('hex').slice(0, 8);
 
-// The one snapshot function: every EXCHANGE_SNAPSHOT_MIN (force: due now, e.g. for an alert), at
-// most once per tick, never before blockedUntil (429). GET /v1/labels/exchanges -> balances of each
+// The one snapshot function: every EXCHANGE_SNAPSHOT_MIN after a stored snapshot (force: due now,
+// e.g. for an alert), labels+blocks in the same collection, at most once per tick, never before
+// blockedUntil (429). A repeated height (CDN cache or stalled index) does not start a 5-min wait,
+// so the next tick retries. Requests send Cache-Control: no-cache (the API rejects unknown query
+// params, so a cache-buster cannot be used). GET /v1/labels/exchanges -> balances of each
 // exchange's labelled transparent addresses at the source's newest block (closing.height), with
 // the address lists (addresses=true, same request) kept as one fingerprint per exchange; for a
 // new height one GET /v1/blocks/{height} -> its timestamp (cached by height in src). The snapshot's
@@ -605,11 +609,11 @@ export const addrPrint = (list) => createHash('sha256').update([...list].sort().
 // time, is not stored. Never throws.
 export async function exchangeSnapshot({ fetchFn, cfg, state, nowMs, force = false, log = console.log }) {
   const ex = state.exchanges;
-  if (nowMs < (ex.blockedUntil || 0) || ex.lastFetchMs === nowMs) return;
+  if (nowMs < (ex.blockedUntil || 0) || ex.lastAttemptMs === nowMs) return;
   if (!force && nowMs - (ex.lastFetchMs || 0) < cfg.exchangeSnapshotMin * MIN - 5_000) return;
-  ex.lastFetchMs = nowMs;
+  ex.lastAttemptMs = nowMs; // same-tick guard only; the 5-min step advances only when a snapshot is stored
   const get = async (path) => {
-    const r = await fetchFn(`${SHIELDEDSCAN_URL}${path}`, { headers: { accept: 'application/json', 'user-agent': USER_AGENT }, signal: AbortSignal.timeout(5_000) });
+    const r = await fetchFn(`${SHIELDEDSCAN_URL}${path}`, { headers: { accept: 'application/json', 'user-agent': USER_AGENT, 'cache-control': 'no-cache', pragma: 'no-cache' }, signal: AbortSignal.timeout(5_000) });
     if (r.status === 429) ex.blockedUntil = nowMs + retryAfterMs(r.headers?.get?.('retry-after'), nowMs);
     if (!r.ok) throw new Error(`HTTP ${r.status}${r.status === 429 ? `, next try ${fmtBkk(ex.blockedUntil)}` : ''}`);
     return r.json();
@@ -632,7 +636,7 @@ export async function exchangeSnapshot({ fetchFn, cfg, state, nowMs, force = fal
     if (!Object.values(x).some((v) => v[0] != null)) throw new Error('no balances');
     if (ex.src?.h !== h) ex.src = { h, t: ex.snaps.find((s) => s.h === h)?.t ?? null, seenMs: nowMs };
     ex.src.seenMs = nowMs;
-    if (h <= (ex.snaps.at(-1)?.h ?? -1)) return; // not a newer block
+    if (h <= (ex.snaps.at(-1)?.h ?? -1)) return; // same height (CDN cache or stalled index): retry next tick, do not start a 5-min wait
     if (ex.src.t == null) {
       const b = await get(`/blocks/${h}`);
       if (b?.height !== h || !Number.isFinite(b.timestamp)) throw new Error(`block ${h}: no timestamp`);
@@ -641,7 +645,9 @@ export async function exchangeSnapshot({ fetchFn, cfg, state, nowMs, force = fal
     if (nowMs - ex.src.t > cfg.exchangeMaxLagMin * MIN) throw new Error(`source block ${h} is ${Math.round((nowMs - ex.src.t) / MIN)} min old`);
     ex.snaps = ex.snaps.filter((s) => s.t >= nowMs - 24 * HOUR - 3 * cfg.exchangeSnapshotMin * MIN && s.t < ex.src.t);
     ex.snaps.push({ t: ex.src.t, h, x });
+    ex.lastFetchMs = nowMs; // 5-min step from a stored snapshot, not from a cached repeat
   } catch (e) {
+    ex.lastFetchMs = nowMs; // failed attempt: wait the step, do not hammer; 429 uses blockedUntil
     log(`exchange snapshot failed: ${e?.message || e}`);
   }
 }
@@ -669,10 +675,11 @@ export function exchangeFlow(snaps, fromMs, toMs, tolMs, clamp = true) {
   }
   if (!deltas.length) return { nodata: changed.length ? 'сменился набор адресов' : 'нет балансов' };
   const net = deltas.reduce((sum, e) => sum + e.d, 0);
-  const top = deltas.filter((e) => Math.abs(e.d) >= 0.5).sort((p, q) => Math.abs(q.d) - Math.abs(p.d)).slice(0, 2);
+  const top = deltas.filter((e) => Math.abs(e.d) >= 0.5).sort((p, q) => Math.abs(q.d) - Math.abs(p.d));
+  const rest = net - top.reduce((sum, e) => sum + e.d, 0);
   const gaps = inside.slice(1).map((s, i) => [inside[i].t, s.t]).filter(([a, b]) => b - a > tolMs);
   return { wantMs, reason, net, top, changed, unmeasured, fromT: first.t, toT: last.t, gaps,
-    startGap: first.t - (toMs - wantMs) > tolMs, endGap: toMs - last.t > tolMs };
+    rest, startGap: first.t - (toMs - wantMs) > tolMs, endGap: toMs - last.t > tolMs };
 }
 
 const fmtDur = (ms) => { const m = Math.round(ms / MIN), h = Math.floor(m / 60); return h ? `${h} ч${m % 60 ? ` ${m % 60} мин` : ''}` : `${m} мин`; };
@@ -688,15 +695,25 @@ export function formatExchangeFlow(f, n, label, note = '') {
   else {
     const dur = fmtDur(f.wantMs);
     rows.push([EX_HEAD, `${Math.round(f.net) === 0 ? 'нетто 0 ZEC' : `нетто ${fmtZec(f.net)} ZEC`} (transparent)`]);
-    if (f.top.length) rows.push(['балансы по биржам', f.top.map((e) => `${n[e.id] || e.id} ${fmtZec(e.d)}`).join(', ')]);
+    const listed = f.top.map((e) => `${n[e.id] || e.id} ${fmtZec(e.d)}`);
+    if (Math.abs(f.rest) >= 0.05) listed.push(`прочие ${fmtZec(f.rest)}`);
+    if (listed.length) rows.push(['балансы по биржам', listed.join(', ')]);
     rows.push(['балансы окно', label === 'watch' ? `окно наблюдения (${dur})`
       : f.reason === 'fan' ? `с прошлого веера (${dur})`
       : f.reason === 'min' ? `${dur} (прошлый веер был меньше часа назад)`
       : `${dur} (веера не было 24 ч или он неизвестен)`]);
     rows.push(['балансы блоки', `${hhmm(f.fromT)}–${hhmm(f.toT)}`]);
-    const cover = [f.startGap && f.endGap ? 'начало и конец окна не покрыты' : f.startGap ? 'начало окна не покрыто' : f.endGap ? 'конец окна не покрыт' : '',
-      ...f.gaps.map(([a, b]) => `пропуск ${Math.round((b - a) / MIN)} мин (${hhmm(a)}–${hhmm(b)})`)].filter(Boolean);
-    rows.push(['балансы покрытие', cover.length ? cover.join('; ') : 'полное']);
+    const edges = f.startGap && f.endGap ? 'начало и конец окна не покрыты' : f.startGap ? 'начало окна не покрыто' : f.endGap ? 'конец окна не покрыт' : '';
+    const gapTxt = (a, b) => `пропуск ${Math.round((b - a) / MIN)} мин (${hhmm(a)}–${hhmm(b)})`;
+    const cover = [edges];
+    if (f.gaps.length > 3) {
+      const tot = f.gaps.reduce((s, [a, b]) => s + (b - a), 0);
+      const [a, b] = f.gaps.reduce((m, g) => g[1] - g[0] > m[1] - m[0] ? g : m);
+      cover.push(`пропуски: ${f.gaps.length}, всего ${fmtDur(tot)}, крупнейший ${Math.round((b - a) / MIN)} мин (${hhmm(a)}–${hhmm(b)})`);
+    } else {
+      cover.push(...f.gaps.map(([a, b]) => gapTxt(a, b)));
+    }
+    rows.push(['балансы покрытие', cover.filter(Boolean).join('; ') || 'полное']);
     const ex = [];
     if (f.changed.length) ex.push(`${names(f.changed, n)}: сменился набор адресов`);
     if (f.unmeasured.length) ex.push(`${names(f.unmeasured, n)}: нет баланса`);
@@ -716,10 +733,11 @@ async function exchangeRows({ fetchFn, cfg, state, nowMs, fromMs, toMs, label, l
   const note = !live || !src ? ''
     : src.t == null ? 'время блока источника неизвестно'
     : src.seenMs - src.t > cfg.exchangeMaxLagMin * MIN ? `отстаёт на ${Math.round((src.seenMs - src.t) / MIN)} мин` : '';
-  // Coverage tolerance = one snapshot step + 2 min (block interval ~75 s + timing jitter). Snapshots
-  // are block-timed every step, so a healthy index never leaves a longer hole; source lag is not
-  // forgiven (it was: step + EXCHANGE_MAX_LAG_MIN = 20 min per edge let 22 of 60 min pass as "полное").
-  const tolMs = (cfg.exchangeSnapshotMin + 2) * MIN;
+  // Coverage tolerance = step + 3 min = 8 min. Snapshot t is the block time, not the fetch time:
+  // a 5-min fetch step plus two blocks (~75 s each) and tick drift stay inside 8 min; a missed
+  // cycle (~10 min, as when a CDN-cached height used to eat the next slot) still shows. The older
+  // step+2=7 min was just below a two-block swing. Edges use the same tolerance (20 min was too loose).
+  const tolMs = (cfg.exchangeSnapshotMin + 3) * MIN;
   const f = exchangeFlow(state.exchanges.snaps, fromMs, toMs, tolMs, label !== 'watch');
   return formatExchangeFlow(f, state.exchanges.names, label, note);
 }
