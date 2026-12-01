@@ -24,6 +24,7 @@
 
 import { readFile, writeFile, rename } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
+import { createHash } from 'node:crypto';
 
 const MIN = 60_000;
 const HL_URL = 'https://api.hyperliquid.xyz/info';
@@ -91,6 +92,11 @@ export function loadConfig(env = process.env) {
 }
 
 // ---------- state ----------
+// Schema of state.exchanges.snaps: 2 = t is the source block time, x[id][1] = address-set
+// fingerprint. A state without it (older cache: t = fetch time, address counts) loses only
+// the balance history and src on load.
+export const EX_SCHEMA = 2;
+
 export function emptyState() {
   return {
     v: 1,
@@ -99,10 +105,10 @@ export function emptyState() {
     lastEpisodeEnd: { long: 0, short: 0 },
     exitWatch: null, // {breachMs, breachPx, untilMs} after a sent short-fan alert
     lastFanMs: null, // breach time of the latest fan, either side
-    // ShieldedScan snapshots {t: time of block h, h, x: {id: [zat|null, addresses]}}, 24 h;
+    // ShieldedScan snapshots {t: time of block h, h, x: {id: [zat|null, address-set fingerprint]}}, 24 h;
     // src: newest source block seen {h, t: its time | null, seenMs: last fetch that returned it};
     // lastFetchMs: one snapshot fetch per tick; blockedUntil: after 429 (Retry-After)
-    exchanges: { snaps: [], names: {}, src: null, lastFetchMs: 0, blockedUntil: 0 },
+    exchanges: { v: EX_SCHEMA, snaps: [], names: {}, src: null, lastFetchMs: 0, blockedUntil: 0 },
     ironflow: { lastCallMs: 0, backoffUntilMs: 0, remaining: null, limit: null, lastError: '', calls: [] },
     stats: { ticks: 0, ironflowCalls: 0, alerts: 0 },
   };
@@ -117,7 +123,9 @@ export async function loadState(path) {
       episodes: { ...base.episodes, ...(s.episodes || {}) },
       lastEpisodeEnd: { ...base.lastEpisodeEnd, ...(s.lastEpisodeEnd || {}) },
       ironflow: { ...base.ironflow, ...(s.ironflow || {}) },
-      exchanges: { ...base.exchanges, ...(s.exchanges || {}), snaps: Array.isArray(s.exchanges?.snaps) ? s.exchanges.snaps : [] },
+      exchanges: s.exchanges?.v === EX_SCHEMA
+        ? { ...base.exchanges, ...s.exchanges, snaps: Array.isArray(s.exchanges.snaps) ? s.exchanges.snaps : [] }
+        : { ...base.exchanges, ...(s.exchanges || {}), v: EX_SCHEMA, snaps: [], src: null }, // old snapshot schema
       stats: { ...base.stats, ...(s.stats || {}) },
       fills: Array.isArray(s.fills) ? s.fills : [],
     };
@@ -585,9 +593,13 @@ function retryAfterMs(v, nowMs) {
   return Number.isFinite(at) && at > nowMs ? at - nowMs : MIN;
 }
 
+// Compact fingerprint of a labelled address set: 8 hex of sha256 over the sorted list.
+export const addrPrint = (list) => createHash('sha256').update([...list].sort().join('\n')).digest('hex').slice(0, 8);
+
 // The one snapshot function: every EXCHANGE_SNAPSHOT_MIN (force: due now, e.g. for an alert), at
 // most once per tick, never before blockedUntil (429). GET /v1/labels/exchanges -> balances of each
-// exchange's labelled transparent addresses at the source's newest block (closing.height); for a
+// exchange's labelled transparent addresses at the source's newest block (closing.height), with
+// the address lists (addresses=true, same request) kept as one fingerprint per exchange; for a
 // new height one GET /v1/blocks/{height} -> its timestamp (cached by height in src). The snapshot's
 // t is that block time; a block older than EXCHANGE_MAX_LAG_MIN at fetch time, or without a known
 // time, is not stored. Never throws.
@@ -603,15 +615,18 @@ export async function exchangeSnapshot({ fetchFn, cfg, state, nowMs, force = fal
     return r.json();
   };
   try {
-    const j = await get(`/labels/exchanges?${new URLSearchParams({ from: utcDay(nowMs - 24 * HOUR), to: utcDay(nowMs + 24 * HOUR), interval: 'day' })}`);
+    const j = await get(`/labels/exchanges?${new URLSearchParams({ from: utcDay(nowMs - 24 * HOUR), to: utcDay(nowMs + 24 * HOUR), interval: 'day', addresses: 'true' })}`);
     const pt = j?.data?.points?.at(-1);
     const h = pt?.closing?.height;
-    if (!Number.isInteger(h) || !Array.isArray(j.exchanges)) throw new Error('unexpected answer');
+    if (!Number.isInteger(h) || !Array.isArray(j.exchanges) || !Array.isArray(j.addresses)) throw new Error('unexpected answer');
+    const lists = {};
+    for (const a of j.addresses) if (a?.exchange && typeof a.address === 'string') (lists[a.exchange] ||= []).push(a.address);
     const x = {};
     for (const e of j.exchanges) {
       if (!e?.id || !Number.isInteger(e.addresses)) continue;
+      if ((lists[e.id]?.length ?? 0) !== e.addresses) throw new Error(`address list of ${e.id} incomplete`);
       const z = pt.exchanges?.[e.id]?.zat;
-      x[e.id] = [Number.isSafeInteger(z) ? z : null, e.addresses]; // null = API "unmeasured", never 0
+      x[e.id] = [Number.isSafeInteger(z) ? z : null, addrPrint(lists[e.id])]; // null = API "unmeasured", never 0
       ex.names[e.id] = e.name || e.id;
     }
     if (!Object.values(x).some((v) => v[0] != null)) throw new Error('no balances');
@@ -634,9 +649,10 @@ export async function exchangeSnapshot({ fetchFn, cfg, state, nowMs, force = fal
 // The one flow function: window [toMs − wantMs, toMs]; wantMs = toMs − fromMs, for a fan alert
 // (clamp) limited to 1 h .. 24 h (24 h when fromMs is unknown); the verdict passes the exact watch.
 // Delta = last snapshot inside the window minus the first one inside (by block time), so nothing
-// before the start or after the end counts. An edge is "not covered" when the nearest snapshot
-// inside is more than tolMs away. Exchanges with a changed labelled-address count, missing in one
-// snapshot, or without a balance are left out; nothing left -> nodata.
+// before the start or after the end counts. Coverage: an edge is "not covered" when the nearest
+// snapshot inside is more than tolMs away; two neighbouring snapshots more than tolMs apart are a
+// gap. Exchanges with a changed labelled-address set, missing in one snapshot, or without a
+// balance are left out; nothing left -> nodata.
 export function exchangeFlow(snaps, fromMs, toMs, tolMs, clamp = true) {
   const sinceMs = fromMs == null ? Infinity : toMs - fromMs;
   const wantMs = clamp ? Math.min(24 * HOUR, Math.max(HOUR, sinceMs)) : sinceMs;
@@ -651,10 +667,11 @@ export function exchangeFlow(snaps, fromMs, toMs, tolMs, clamp = true) {
     else if (a[0] == null || b[0] == null) unmeasured.push(id);
     else deltas.push({ id, d: (b[0] - a[0]) / 1e8 });
   }
-  if (!deltas.length) return { nodata: changed.length ? 'сменился набор меток' : 'нет балансов' };
+  if (!deltas.length) return { nodata: changed.length ? 'сменился набор адресов' : 'нет балансов' };
   const net = deltas.reduce((sum, e) => sum + e.d, 0);
   const top = deltas.filter((e) => Math.abs(e.d) >= 0.5).sort((p, q) => Math.abs(q.d) - Math.abs(p.d)).slice(0, 2);
-  return { wantMs, reason, net, top, changed, unmeasured, fromT: first.t, toT: last.t,
+  const gaps = inside.slice(1).map((s, i) => [inside[i].t, s.t]).filter(([a, b]) => b - a > tolMs);
+  return { wantMs, reason, net, top, changed, unmeasured, fromT: first.t, toT: last.t, gaps,
     startGap: first.t - (toMs - wantMs) > tolMs, endGap: toMs - last.t > tolMs };
 }
 
@@ -677,9 +694,11 @@ export function formatExchangeFlow(f, n, label, note = '') {
       : f.reason === 'min' ? `${dur} (прошлый веер был меньше часа назад)`
       : `${dur} (веера не было 24 ч или он неизвестен)`]);
     rows.push(['балансы блоки', `${hhmm(f.fromT)}–${hhmm(f.toT)}`]);
-    rows.push(['балансы покрытие', f.startGap && f.endGap ? 'начало и конец окна не покрыты' : f.startGap ? 'начало окна не покрыто' : f.endGap ? 'конец окна не покрыт' : 'полное']);
+    const cover = [f.startGap && f.endGap ? 'начало и конец окна не покрыты' : f.startGap ? 'начало окна не покрыто' : f.endGap ? 'конец окна не покрыт' : '',
+      ...f.gaps.map(([a, b]) => `пропуск ${Math.round((b - a) / MIN)} мин (${hhmm(a)}–${hhmm(b)})`)].filter(Boolean);
+    rows.push(['балансы покрытие', cover.length ? cover.join('; ') : 'полное']);
     const ex = [];
-    if (f.changed.length) ex.push(`${names(f.changed, n)}: сменился набор меток`);
+    if (f.changed.length) ex.push(`${names(f.changed, n)}: сменился набор адресов`);
     if (f.unmeasured.length) ex.push(`${names(f.unmeasured, n)}: нет баланса`);
     if (ex.length) rows.push(['балансы исключены', ex.join('; ')]);
   }
@@ -697,7 +716,10 @@ async function exchangeRows({ fetchFn, cfg, state, nowMs, fromMs, toMs, label, l
   const note = !live || !src ? ''
     : src.t == null ? 'время блока источника неизвестно'
     : src.seenMs - src.t > cfg.exchangeMaxLagMin * MIN ? `отстаёт на ${Math.round((src.seenMs - src.t) / MIN)} мин` : '';
-  const tolMs = (cfg.exchangeSnapshotMin + cfg.exchangeMaxLagMin) * MIN; // snapshot step + allowed source lag
+  // Coverage tolerance = one snapshot step + 2 min (block interval ~75 s + timing jitter). Snapshots
+  // are block-timed every step, so a healthy index never leaves a longer hole; source lag is not
+  // forgiven (it was: step + EXCHANGE_MAX_LAG_MIN = 20 min per edge let 22 of 60 min pass as "полное").
+  const tolMs = (cfg.exchangeSnapshotMin + 2) * MIN;
   const f = exchangeFlow(state.exchanges.snaps, fromMs, toMs, tolMs, label !== 'watch');
   return formatExchangeFlow(f, state.exchanges.names, label, note);
 }
