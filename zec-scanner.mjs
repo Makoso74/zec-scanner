@@ -96,7 +96,9 @@ export function emptyState() {
     lastEpisodeEnd: { long: 0, short: 0 },
     exitWatch: null, // {breachMs, breachPx, untilMs} after a sent short-fan alert
     lastFanMs: null, // breach time of the latest fan, either side
-    exchanges: { snaps: [], names: {} }, // ShieldedScan snapshots {t, h, x: {id: [zat, addresses]}}, 24 h
+    // ShieldedScan snapshots {t: first sighting of block h, h, x: {id: [zat|null, addresses]}}, 24 h;
+    // lastFetchMs: one request per tick; blockedUntil: after 429 (Retry-After)
+    exchanges: { snaps: [], names: {}, lastFetchMs: 0, blockedUntil: 0 },
     ironflow: { lastCallMs: 0, backoffUntilMs: 0, remaining: null, limit: null, lastError: '', calls: [] },
     stats: { ticks: 0, ironflowCalls: 0, alerts: 0 },
   };
@@ -111,7 +113,7 @@ export async function loadState(path) {
       episodes: { ...base.episodes, ...(s.episodes || {}) },
       lastEpisodeEnd: { ...base.lastEpisodeEnd, ...(s.lastEpisodeEnd || {}) },
       ironflow: { ...base.ironflow, ...(s.ironflow || {}) },
-      exchanges: { snaps: Array.isArray(s.exchanges?.snaps) ? s.exchanges.snaps : [], names: s.exchanges?.names || {} },
+      exchanges: { ...base.exchanges, ...(s.exchanges || {}), snaps: Array.isArray(s.exchanges?.snaps) ? s.exchanges.snaps : [] },
       stats: { ...base.stats, ...(s.stats || {}) },
       fills: Array.isArray(s.fills) ? s.fills : [],
     };
@@ -503,7 +505,7 @@ export async function checkExitWatch({ cfg, state, fetchFn, nowMs, tape, log }) 
     catch (e) { log(`exit watch candles failed: ${e?.message || e}`); }
     const flow = await takerFlow({ fetchFn, cfg, ifs: state.ironflow, tape, kind: 'short', nowMs, toMs: w.untilMs, fills: state.fills, log, anySign: true });
     const ifs = state.ironflow;
-    const exLine = await exchangeLine({ fetchFn, cfg, state, nowMs, fromMs: w.breachMs, label: 'watch', log });
+    const exLine = await exchangeLine({ fetchFn, cfg, state, nowMs, fromMs: w.breachMs, toMs: w.untilMs, label: 'watch', log });
     const v = formatExitVerdict(w, { cfg, flow, hi, priceNow: hi?.close ?? null, nowMs, credits: { remaining: ifs.remaining, limit: ifs.limit }, exLine });
     const tg = await sendTelegram(fetchFn, cfg, v.text, log);
     return { ...v, tg };
@@ -517,80 +519,106 @@ export async function checkExitWatch({ cfg, state, fetchFn, nowMs, tape, log }) 
 const HOUR = 60 * MIN;
 const utcDay = (ms) => new Date(ms).toISOString().slice(0, 10);
 
-// The one snapshot function. Reuses the latest snapshot younger than maxAgeMs, otherwise
-// one GET (5 s): balances of each exchange's labelled transparent addresses at the newest
-// block. Stores it, prunes > 24 h. Never throws: failure -> null.
-export async function exchangeSnapshot({ fetchFn, cfg, state, nowMs, maxAgeMs, log = console.log }) {
+// Retry-After: seconds or an HTTP date; missing/invalid -> 60 s.
+function retryAfterMs(v, nowMs) {
+  const sec = Number(v);
+  if (v != null && v !== '' && Number.isFinite(sec) && sec >= 0) return sec * 1000;
+  const at = Date.parse(v ?? '');
+  return Number.isFinite(at) && at > nowMs ? at - nowMs : MIN;
+}
+
+// The one snapshot function: at most one GET (5 s) per tick, every EXCHANGE_SNAPSHOT_MIN
+// (force: due now, e.g. for an alert), never before blockedUntil (429). Balances of each
+// exchange's labelled transparent addresses at the newest block. A block that is not newer
+// than the last snapshot adds nothing, so t = first sighting of the data, not the request.
+// Never throws.
+export async function exchangeSnapshot({ fetchFn, cfg, state, nowMs, force = false, log = console.log }) {
   const ex = state.exchanges;
-  const last = ex.snaps.at(-1);
-  if (last && nowMs - last.t < maxAgeMs) return last;
+  if (nowMs < (ex.blockedUntil || 0) || ex.lastFetchMs === nowMs) return;
+  if (!force && nowMs - (ex.lastFetchMs || 0) < cfg.exchangeSnapshotMin * MIN - 5_000) return;
+  ex.lastFetchMs = nowMs;
   try {
     const q = new URLSearchParams({ from: utcDay(nowMs - 24 * HOUR), to: utcDay(nowMs + 24 * HOUR), interval: 'day' });
     const r = await fetchFn(`${SHIELDEDSCAN_EXCHANGES_URL}?${q}`, { headers: { accept: 'application/json', 'user-agent': USER_AGENT }, signal: AbortSignal.timeout(5_000) });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    if (r.status === 429) ex.blockedUntil = nowMs + retryAfterMs(r.headers?.get?.('retry-after'), nowMs);
+    if (!r.ok) throw new Error(`HTTP ${r.status}${r.status === 429 ? `, next try ${fmtBkk(ex.blockedUntil)}` : ''}`);
     const j = await r.json();
     const pt = j?.data?.points?.at(-1);
     if (!pt || !Number.isFinite(pt.closing?.height) || !Array.isArray(j.exchanges)) throw new Error('unexpected answer');
     const x = {};
     for (const e of j.exchanges) {
+      if (!e?.id || !Number.isInteger(e.addresses)) continue;
       const z = pt.exchanges?.[e.id]?.zat;
-      if (Number.isSafeInteger(z) && Number.isInteger(e.addresses)) { x[e.id] = [z, e.addresses]; ex.names[e.id] = e.name || e.id; }
+      x[e.id] = [Number.isSafeInteger(z) ? z : null, e.addresses]; // null = API "unmeasured", never 0
+      ex.names[e.id] = e.name || e.id;
     }
-    if (!Object.keys(x).length) throw new Error('no balances');
-    const snap = { t: nowMs, h: pt.closing.height, x };
+    if (!Object.values(x).some((v) => v[0] != null)) throw new Error('no balances');
+    if (pt.closing.height <= (ex.snaps.at(-1)?.h ?? -1)) return; // same block again: keep its first sighting
     ex.snaps = ex.snaps.filter((s) => s.t >= nowMs - 24 * HOUR - 3 * cfg.exchangeSnapshotMin * MIN && s.t < nowMs);
-    ex.snaps.push(snap);
-    return snap;
+    ex.snaps.push({ t: nowMs, h: pt.closing.height, x });
   } catch (e) {
     log(`exchange snapshot failed: ${e?.message || e}`);
-    return null;
   }
 }
 
-// The one flow function: cur − latest snapshot at/before the window start. Window =
-// since fromMs, clamped to 1 h .. 24 h (24 h when fromMs is unknown). Exchanges whose
-// labelled-address count changed between the two snapshots, or that are missing in one, are left out.
-export function exchangeFlow(snaps, cur, fromMs, nowMs) {
-  const wantMs = fromMs == null ? 24 * HOUR : Math.min(24 * HOUR, Math.max(HOUR, nowMs - fromMs));
-  const reason = fromMs == null || nowMs - fromMs > 24 * HOUR ? 'max' : nowMs - fromMs < HOUR ? 'min' : 'fan';
+// The one flow function over [fromMs, toMs]: end = latest snapshot at/before toMs, base = latest
+// at/before the window start; window = toMs − fromMs clamped to 1 h .. 24 h (24 h when fromMs is
+// unknown). Exchanges with a changed labelled-address count, missing in one snapshot, or without a
+// balance are left out; nothing left -> nodata. stale: end snapshot older than staleMs before toMs.
+export function exchangeFlow(snaps, fromMs, toMs, staleMs) {
+  const cur = snaps.filter((s) => s.t <= toMs).at(-1);
+  if (!cur) return null;
+  const sinceMs = fromMs == null ? Infinity : toMs - fromMs;
+  const wantMs = Math.min(24 * HOUR, Math.max(HOUR, sinceMs));
+  const reason = sinceMs > 24 * HOUR ? 'max' : sinceMs < HOUR ? 'min' : 'fan';
   const older = snaps.filter((s) => s.t < cur.t);
-  const base = older.filter((s) => s.t <= nowMs - wantMs).at(-1) || older[0];
-  if (!base || cur.t - base.t < HOUR) return { accumulating: true, haveMs: base ? cur.t - base.t : 0 };
-  const deltas = [], changed = [];
+  const covered = older.filter((s) => s.t <= toMs - wantMs).at(-1); // snapshot at/before the window start
+  const base = covered || older[0]; // otherwise the oldest one: the window start is not covered
+  if (!base || (!covered && cur.t - base.t < HOUR)) return { accumulating: true, haveMs: base ? cur.t - base.t : 0 };
+  const deltas = [], changed = [], unmeasured = [];
   for (const id of new Set([...Object.keys(base.x), ...Object.keys(cur.x)])) {
     const a = base.x[id], b = cur.x[id];
-    if (!a || !b || a[1] !== b[1]) { changed.push(id); continue; }
-    deltas.push({ id, d: (b[0] - a[0]) / 1e8 });
+    if (!a || !b || a[1] !== b[1]) changed.push(id);
+    else if (a[0] == null || b[0] == null) unmeasured.push(id);
+    else deltas.push({ id, d: (b[0] - a[0]) / 1e8 });
   }
+  if (!deltas.length) return { nodata: changed.length ? 'сменился набор меток' : 'нет балансов' };
   const net = deltas.reduce((sum, e) => sum + e.d, 0);
   const top = deltas.filter((e) => Math.abs(e.d) >= 0.5).sort((p, q) => Math.abs(q.d) - Math.abs(p.d)).slice(0, 2);
-  return { spanMs: cur.t - base.t, wantMs, reason, incomplete: cur.t - base.t < wantMs - 1.5 * MIN, net, top, changed, height: cur.h };
+  const spanMs = cur.t - base.t;
+  return { spanMs, wantMs, reason, incomplete: !covered, net, top, changed, unmeasured, dataMs: cur.t, stale: toMs - cur.t > staleMs };
 }
 
 const fmtDur = (ms) => { const m = Math.round(ms / MIN), h = Math.floor(m / 60); return h ? `${h} ч${m % 60 ? ` ${m % 60} мин` : ''}` : `${m} мин`; };
+const names = (ids, n) => ids.map((id) => n[id] || id).join(', ');
 
-// The one line formatter. label: 'fan' context of a fan alert, 'watch' for the exit verdict.
-export function formatExchangeFlow(f, names, label) {
+// The one line formatter. label: 'fan' for a fan alert, 'watch' for the exit verdict.
+export function formatExchangeFlow(f, n, label) {
   if (!f) return 'Биржи: нет данных';
+  if (f.nodata) return `Биржи: нет данных (${f.nodata})`;
   if (f.accumulating) return `Биржи: история накапливается (есть ${fmtDur(f.haveMs)}, нужно ≥ 1 ч)`;
   const head = label === 'watch' ? `Биржи за окно наблюдения (${fmtDur(f.spanMs)})`
     : f.reason === 'fan' ? `Биржи с прошлого веера (${fmtDur(f.spanMs)})`
     : f.reason === 'min' ? `Биржи за ${fmtDur(f.spanMs)} (прошлый веер был меньше часа назад)`
     : `Биржи за ${fmtDur(f.spanMs)} (веера не было 24 ч или он неизвестен)`;
   const net = Math.round(f.net) === 0 ? 'нетто 0 ZEC' : `нетто ${fmtZec(f.net)} ZEC ${f.net > 0 ? 'на биржи' : 'с бирж'}`;
-  const top = f.top.length ? ` (${f.top.map((e) => `${names[e.id] || e.id} ${fmtZec(e.d)}`).join(', ')})` : '';
+  const top = f.top.length ? ` (${f.top.map((e) => `${n[e.id] || e.id} ${fmtZec(e.d)}`).join(', ')})` : '';
   const parts = [`${head}: ${net}${top}`];
   if (f.incomplete) parts.push(`неполное окно: есть ${fmtDur(f.spanMs)} из ${fmtDur(f.wantMs)}`);
-  if (f.changed.length) parts.push(`без ${f.changed.map((id) => names[id] || id).join(', ')}: сменился набор меток`);
+  if (f.changed.length) parts.push(`без ${names(f.changed, n)}: сменился набор меток`);
+  if (f.unmeasured.length) parts.push(`без ${names(f.unmeasured, n)}: нет баланса`);
+  parts.push(`данные на ${fmtBkk(f.dataMs).slice(0, 5)}${f.stale ? ', индекс отстаёт' : ''}`);
   parts.push('transparent, нижняя оценка');
   return parts.join(' · ');
 }
 
-// Fresh snapshot (≤ 1 min old) + flow + line for an alert or the verdict; null when switched off.
-async function exchangeLine({ fetchFn, cfg, state, nowMs, fromMs, label, log }) {
+// Line for an alert (toMs = now: may take this tick's one snapshot) or the verdict (toMs = window
+// end in the past: no request, later data is never used); null when switched off.
+async function exchangeLine({ fetchFn, cfg, state, nowMs, fromMs, toMs, label, log }) {
   if (!cfg.exchangeFlows) return null;
-  const cur = await exchangeSnapshot({ fetchFn, cfg, state, nowMs, maxAgeMs: MIN, log });
-  return formatExchangeFlow(cur && exchangeFlow(state.exchanges.snaps, cur, fromMs, nowMs), state.exchanges.names, label);
+  if (toMs >= nowMs) await exchangeSnapshot({ fetchFn, cfg, state, nowMs, force: true, log });
+  const staleMs = (cfg.exchangeSnapshotMin + 2) * MIN;
+  return formatExchangeFlow(exchangeFlow(state.exchanges.snaps, fromMs, toMs, staleMs), state.exchanges.names, label);
 }
 
 // ---------- network ----------
@@ -667,7 +695,7 @@ export async function sendTelegram(fetchFn, cfg, text, log = console.log) {
 export async function runTick({ cfg, state, fetchFn = fetch, nowMs = Date.now(), log = console.log, tape = null }) {
   const out = { gate: null, ironflowCalled: false, ironflow: null, alerts: [], added: 0, verdict: null };
   state.stats.ticks++;
-  if (cfg.exchangeFlows) await exchangeSnapshot({ fetchFn, cfg, state, nowMs, maxAgeMs: cfg.exchangeSnapshotMin * MIN - 5_000, log });
+  if (cfg.exchangeFlows) await exchangeSnapshot({ fetchFn, cfg, state, nowMs, log });
   if (cfg.exitVerdict) out.verdict = await checkExitWatch({ cfg, state, fetchFn, nowMs, tape, log });
 
   let candles = [];
@@ -722,6 +750,7 @@ export async function runTick({ cfg, state, fetchFn = fetch, nowMs = Date.now(),
   out.added = mergeFills(state, res.rows, nowMs, cfg.lookbackMin + cfg.episodeCooldownMin + 15);
   const priceNow = gate.priceNow ?? state.fills.at(-1)?.px ?? null;
 
+  const fanBefore = state.lastFanMs; // both fans of one tick measure since the fan before this tick
   for (const side of ['long', 'short']) {
     let ep = state.episodes[side];
     if (ep) {
@@ -741,15 +770,14 @@ export async function runTick({ cfg, state, fetchFn = fetch, nowMs = Date.now(),
     };
     extendEpisode(ep, state.fills, side, cfg); // window fills + everything that continues the wave
     state.episodes[side] = ep;
-    const prevFanMs = state.lastFanMs;
-    state.lastFanMs = ep.breachMs;
+    state.lastFanMs = Math.max(state.lastFanMs ?? 0, ep.breachMs);
 
     const fr = freshness(ep, priceNow, nowMs, cfg);
     let send = true;
     if (side === 'short' && !cfg.notifyShorts) send = false;
     if (side === 'long' && !fr.fresh && !cfg.sendStale) send = false;
     const flow = send ? await takerFlow({ fetchFn, cfg, ifs, tape, kind: side, nowMs, fills: state.fills, log }) : null;
-    const exLine = send ? await exchangeLine({ fetchFn, cfg, state, nowMs, fromMs: prevFanMs, label: 'fan', log }) : null;
+    const exLine = send ? await exchangeLine({ fetchFn, cfg, state, nowMs, fromMs: fanBefore, toMs: nowMs, label: 'fan', log }) : null;
     const text = formatAlert(side, ep, { priceNow, cfg, credits: { remaining: ifs.remaining, limit: ifs.limit }, nowMs, flow, exLine });
     if (send) {
       const tg = await sendTelegram(fetchFn, cfg, text, log);
