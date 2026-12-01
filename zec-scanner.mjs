@@ -561,23 +561,21 @@ export async function exchangeSnapshot({ fetchFn, cfg, state, nowMs, force = fal
   }
 }
 
-// The one flow function over [fromMs, toMs]: end = latest snapshot at/before toMs, base = latest
-// at/before the window start; window = toMs − fromMs clamped to 1 h .. 24 h (24 h when fromMs is
-// unknown). Exchanges with a changed labelled-address count, missing in one snapshot, or without a
-// balance are left out; nothing left -> nodata. stale: end snapshot older than staleMs before toMs.
-export function exchangeFlow(snaps, fromMs, toMs, staleMs) {
-  const cur = snaps.filter((s) => s.t <= toMs).at(-1);
-  if (!cur) return null;
+// The one flow function: window = toMs − fromMs clamped to 1 h .. 24 h (24 h when fromMs is
+// unknown), ending at toMs. Delta = last snapshot inside [start, end] minus the first one inside,
+// so nothing seen before the start or after the end counts. An edge is "not covered" when the
+// nearest snapshot inside is more than tolMs away from it. Exchanges with a changed labelled-address
+// count, missing in one snapshot, or without a balance are left out; nothing left -> nodata.
+export function exchangeFlow(snaps, fromMs, toMs, tolMs) {
   const sinceMs = fromMs == null ? Infinity : toMs - fromMs;
   const wantMs = Math.min(24 * HOUR, Math.max(HOUR, sinceMs));
   const reason = sinceMs > 24 * HOUR ? 'max' : sinceMs < HOUR ? 'min' : 'fan';
-  const older = snaps.filter((s) => s.t < cur.t);
-  const covered = older.filter((s) => s.t <= toMs - wantMs).at(-1); // snapshot at/before the window start
-  const base = covered || older[0]; // otherwise the oldest one: the window start is not covered
-  if (!base || (!covered && cur.t - base.t < HOUR)) return { accumulating: true, haveMs: base ? cur.t - base.t : 0 };
+  const inside = snaps.filter((s) => s.t >= toMs - wantMs && s.t <= toMs);
+  if (inside.length < 2) return { nodata: 'нет снимков в окне' };
+  const first = inside[0], last = inside.at(-1);
   const deltas = [], changed = [], unmeasured = [];
-  for (const id of new Set([...Object.keys(base.x), ...Object.keys(cur.x)])) {
-    const a = base.x[id], b = cur.x[id];
+  for (const id of new Set([...Object.keys(first.x), ...Object.keys(last.x)])) {
+    const a = first.x[id], b = last.x[id];
     if (!a || !b || a[1] !== b[1]) changed.push(id);
     else if (a[0] == null || b[0] == null) unmeasured.push(id);
     else deltas.push({ id, d: (b[0] - a[0]) / 1e8 });
@@ -585,29 +583,30 @@ export function exchangeFlow(snaps, fromMs, toMs, staleMs) {
   if (!deltas.length) return { nodata: changed.length ? 'сменился набор меток' : 'нет балансов' };
   const net = deltas.reduce((sum, e) => sum + e.d, 0);
   const top = deltas.filter((e) => Math.abs(e.d) >= 0.5).sort((p, q) => Math.abs(q.d) - Math.abs(p.d)).slice(0, 2);
-  const spanMs = cur.t - base.t;
-  return { spanMs, wantMs, reason, incomplete: !covered, net, top, changed, unmeasured, dataMs: cur.t, stale: toMs - cur.t > staleMs };
+  return { wantMs, reason, net, top, changed, unmeasured, fromT: first.t, toT: last.t,
+    startGap: first.t - (toMs - wantMs) > tolMs, endGap: toMs - last.t > tolMs };
 }
 
 const fmtDur = (ms) => { const m = Math.round(ms / MIN), h = Math.floor(m / 60); return h ? `${h} ч${m % 60 ? ` ${m % 60} мин` : ''}` : `${m} мин`; };
 const names = (ids, n) => ids.map((id) => n[id] || id).join(', ');
+const hhmm = (ms) => fmtBkk(ms).slice(0, 5);
 
 // The one line formatter. label: 'fan' for a fan alert, 'watch' for the exit verdict.
+// "Снимки HH:MM–HH:MM" = when the scanner first saw those blocks (the data can be a bit older).
 export function formatExchangeFlow(f, n, label) {
-  if (!f) return 'Биржи: нет данных';
   if (f.nodata) return `Биржи: нет данных (${f.nodata})`;
-  if (f.accumulating) return `Биржи: история накапливается (есть ${fmtDur(f.haveMs)}, нужно ≥ 1 ч)`;
-  const head = label === 'watch' ? `Биржи за окно наблюдения (${fmtDur(f.spanMs)})`
-    : f.reason === 'fan' ? `Биржи с прошлого веера (${fmtDur(f.spanMs)})`
-    : f.reason === 'min' ? `Биржи за ${fmtDur(f.spanMs)} (прошлый веер был меньше часа назад)`
-    : `Биржи за ${fmtDur(f.spanMs)} (веера не было 24 ч или он неизвестен)`;
+  const dur = fmtDur(f.wantMs);
+  const head = label === 'watch' ? `Биржи за окно наблюдения (${dur})`
+    : f.reason === 'fan' ? `Биржи с прошлого веера (${dur})`
+    : f.reason === 'min' ? `Биржи за ${dur} (прошлый веер был меньше часа назад)`
+    : `Биржи за ${dur} (веера не было 24 ч или он неизвестен)`;
   const net = Math.round(f.net) === 0 ? 'нетто 0 ZEC' : `нетто ${fmtZec(f.net)} ZEC ${f.net > 0 ? 'на биржи' : 'с бирж'}`;
   const top = f.top.length ? ` (${f.top.map((e) => `${n[e.id] || e.id} ${fmtZec(e.d)}`).join(', ')})` : '';
+  const gap = f.startGap && f.endGap ? '; начало и конец окна не покрыты' : f.startGap ? '; начало окна не покрыто' : f.endGap ? '; конец окна не покрыт' : '';
   const parts = [`${head}: ${net}${top}`];
-  if (f.incomplete) parts.push(`неполное окно: есть ${fmtDur(f.spanMs)} из ${fmtDur(f.wantMs)}`);
   if (f.changed.length) parts.push(`без ${names(f.changed, n)}: сменился набор меток`);
   if (f.unmeasured.length) parts.push(`без ${names(f.unmeasured, n)}: нет баланса`);
-  parts.push(`данные на ${fmtBkk(f.dataMs).slice(0, 5)}${f.stale ? ', индекс отстаёт' : ''}`);
+  parts.push(`Снимки ${hhmm(f.fromT)}–${hhmm(f.toT)}${gap}`);
   parts.push('transparent, нижняя оценка');
   return parts.join(' · ');
 }
@@ -617,8 +616,8 @@ export function formatExchangeFlow(f, n, label) {
 async function exchangeLine({ fetchFn, cfg, state, nowMs, fromMs, toMs, label, log }) {
   if (!cfg.exchangeFlows) return null;
   if (toMs >= nowMs) await exchangeSnapshot({ fetchFn, cfg, state, nowMs, force: true, log });
-  const staleMs = (cfg.exchangeSnapshotMin + 2) * MIN;
-  return formatExchangeFlow(exchangeFlow(state.exchanges.snaps, fromMs, toMs, staleMs), state.exchanges.names, label);
+  const tolMs = (cfg.exchangeSnapshotMin + 2) * MIN; // one snapshot step + 2 min
+  return formatExchangeFlow(exchangeFlow(state.exchanges.snaps, fromMs, toMs, tolMs), state.exchanges.names, label);
 }
 
 // ---------- network ----------
