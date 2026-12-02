@@ -24,7 +24,7 @@
 
 import { readFile, writeFile, rename } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 const MIN = 60_000;
 const HL_URL = 'https://api.hyperliquid.xyz/info';
@@ -67,6 +67,8 @@ export function loadConfig(env = process.env) {
     episodeCooldownMin: num('EPISODE_COOLDOWN_MIN', 20),
     exitWatchMin: num('EXIT_WATCH_MIN', 60),
     exitVerdict: flag('EXIT_VERDICT', true), // verdict message at the end of the exit watch
+    alertRetryMin: num('ALERT_RETRY_MIN', 30), // a fan alert that Telegram definitely rejected is retried this long
+    verdictRetryMin: num('VERDICT_RETRY_MIN', 360), // same for the exit verdict (it stays useful much longer)
     exitNeutralZec: num('EXIT_NEUTRAL_ZEC', 50), // |taker net| below this -> "нейтрально"
     exchangeFlows: flag('EXCHANGE_FLOWS', true), // ShieldedScan exchange balance snapshots + line in alerts
     exchangeSnapshotMin: Math.max(1, num('EXCHANGE_SNAPSHOT_MIN', 5)), // snapshot step inside the 60 s loop
@@ -111,6 +113,10 @@ export function emptyState() {
     // blockedUntil: after 429 (Retry-After)
     exchanges: { v: EX_SCHEMA, snaps: [], names: {}, src: null, lastFetchMs: 0, lastAttemptMs: 0, blockedUntil: 0 },
     ironflow: { lastCallMs: 0, backoffUntilMs: 0, remaining: null, limit: null, lastError: '', calls: [] },
+    // Telegram messages not yet confirmed: {id, kind, text, createdMs, expireMs, attempts, nextTryMs, status, runId}
+    outbox: [],
+    // messages whose delivery outcome is unknown (timeout, killed mid-send): never resent, shown in the next alert
+    unconfirmed: [],
     stats: { ticks: 0, ironflowCalls: 0, alerts: 0 },
   };
 }
@@ -129,6 +135,8 @@ export async function loadState(path) {
         : { ...base.exchanges, ...(s.exchanges || {}), v: EX_SCHEMA, snaps: [], src: null }, // old snapshot schema
       stats: { ...base.stats, ...(s.stats || {}) },
       fills: Array.isArray(s.fills) ? s.fills : [],
+      outbox: Array.isArray(s.outbox) ? s.outbox : [],
+      unconfirmed: Array.isArray(s.unconfirmed) ? s.unconfirmed : [],
     };
   } catch {
     return emptyState();
@@ -338,6 +346,7 @@ export function formatAlert(kind, ep, ctx) {
   if (kind === 'short') stats.push(['окно наблюдения', `до ${fmtBkk(ep.breachMs + cfg.exitWatchMin * MIN).slice(0, 5)} (${cfg.exitWatchMin} мин)`]);
   if (tk) stats.push(...tk.stats);
   if (ctx.exRows) stats.push(...ctx.exRows);
+  for (const u of ctx.unconfirmed || []) stats.push(['недоставлено ранее', `${u.kind} ${fmtBkk(u.atMs, true)}: ${u.why}`]);
   stats.push(['Ironflow кредиты', fmtCredits(credits)], nowRow(nowMs));
   return renderMessage(human, stats);
 }
@@ -539,7 +548,7 @@ const VERDICT_TEXT = {
 const highNote = (hi) => (hi ? (hi.renewed ? 'максимум обновлён' : 'максимум пока не обновлён') : 'максимум: нет данных');
 
 export function formatExitVerdict(w, ctx) {
-  const { cfg, flow, hi, priceNow, nowMs, credits } = ctx;
+  const { cfg, flow, hi, priceNow, nowMs, credits, lateMin = 0 } = ctx;
   const kind = exitVerdictKind(flow, cfg);
   const shift = priceNow ? ((priceNow - w.breachPx) / w.breachPx) * 100 : 0;
   const tk = flow ? formatTakerFlow(flow, cfg, 'short') : null;
@@ -547,11 +556,13 @@ export function formatExitVerdict(w, ctx) {
     `ZEC · итог окна после веера шортов ${fmtBkk(w.breachMs).slice(0, 5)}–${fmtBkk(w.untilMs).slice(0, 5)}`,
     `Цена: ${w.breachPx.toFixed(2)}$ → ${priceNow ? `${priceNow.toFixed(2)}$ (${fmtPct(shift)})` : 'сейчас нет данных'} · ${highNote(hi)}`];
   if (tk) human.push(tk.human);
+  if (lateMin > 0) human.push(`⏱ Итог пришёл с опозданием на ${Math.round(lateMin)} мин (перезапуск или сбой): тейкеры за конец окна могли не попасть в данные`);
   const stats = [['вердикт', kind], ['окно наблюдения', `${cfg.exitWatchMin} мин`], ['цена пробоя', w.breachPx.toFixed(2)],
     ['цена сейчас', priceNow ? priceNow.toFixed(2) : '—'], ['сдвиг цены', fmtPct(shift)]];
   if (hi) stats.push(['максимум после пробоя', hi.peak.toFixed(2)], [`максимум за последние ${cfg.windowMin} мин`, `${hi.lastHigh.toFixed(2)} (${hi.renewed ? 'обновлён' : 'не обновлён'})`]);
   else stats.push(['максимум', 'нет данных']);
   if (tk) stats.push(...tk.stats);
+  if (lateMin > 0) stats.push(['опоздание итога', `${Math.round(lateMin)} мин`]);
   stats.push(['примечание', 'это фьючерсные позиции, не вывод монет с биржи']);
   if (ctx.exRows) stats.push(...ctx.exRows);
   if (flow?.mode === 'exact' && credits?.remaining != null) stats.push(['Ironflow кредиты', fmtCredits(credits)]);
@@ -559,13 +570,16 @@ export function formatExitVerdict(w, ctx) {
   return { kind, text: renderMessage(human, stats) };
 }
 
-// Called every tick before the gate; acts once, on the first tick past untilMs. Never throws.
-export async function checkExitWatch({ cfg, state, fetchFn, nowMs, tape, log }) {
+// Called every tick before the gate. The window is closed only AFTER the verdict is queued in
+// state.outbox (see flushOutbox), never before: a failed send, a late first tick after a restart or an
+// error while building the text no longer loses it. A late verdict is still sent, marked as late.
+// Never throws.
+export async function checkExitWatch({ cfg, state, fetchFn, nowMs, tape, log, persist }) {
   const w = state.exitWatch;
   if (!w || nowMs < w.untilMs) return null;
-  state.exitWatch = null;
   const lagMin = (nowMs - w.untilMs) / MIN;
-  if (lagMin > cfg.windowMin) { log(`exit watch ${fmtBkk(w.untilMs)} missed by ${lagMin.toFixed(1)} min, no verdict`); return null; }
+  const lateMin = lagMin > cfg.pollIntervalSec / 60 + 1 ? lagMin : 0;
+  let v;
   try {
     let hi = null;
     try { hi = watchHighs(await fetchCandles(fetchFn, cfg, nowMs, w.breachMs - MIN), w, cfg); }
@@ -573,13 +587,20 @@ export async function checkExitWatch({ cfg, state, fetchFn, nowMs, tape, log }) 
     const flow = await takerFlow({ fetchFn, cfg, ifs: state.ironflow, tape, kind: 'short', nowMs, toMs: w.untilMs, fills: state.fills, log, anySign: true });
     const ifs = state.ironflow;
     const exRows = await exchangeRows({ fetchFn, cfg, state, nowMs, fromMs: w.breachMs, toMs: w.untilMs, label: 'watch', log });
-    const v = formatExitVerdict(w, { cfg, flow, hi, priceNow: hi?.close ?? null, nowMs, credits: { remaining: ifs.remaining, limit: ifs.limit }, exRows });
-    const tg = await sendTelegram(fetchFn, cfg, v.text, log);
-    return { ...v, tg };
+    v = formatExitVerdict(w, { cfg, flow, hi, priceNow: hi?.close ?? null, nowMs, credits: { remaining: ifs.remaining, limit: ifs.limit }, exRows, lateMin });
   } catch (e) {
-    log(`exit watch failed: ${e?.message || e}`);
-    return null;
+    w.errors = (w.errors || 0) + 1;
+    log(`exit watch failed (${w.errors}/3): ${e?.message || e}`);
+    if (w.errors < 3) return null; // the window stays open, the next tick tries again
+    v = { kind: 'nodata', text: renderMessage([`Итог: ⚪ не подтверждено: не удалось собрать данные окна`, `ZEC · итог окна после веера шортов ${fmtBkk(w.breachMs).slice(0, 5)}–${fmtBkk(w.untilMs).slice(0, 5)}`], [['вердикт', 'nodata'], nowRow(nowMs)]) };
   }
+  if (state.exitWatch !== w) return null; // an abandoned (timed-out) tick already handled this window
+  const id = `verdict:${w.breachMs}`;
+  enqueue(state, { id, kind: 'verdict', text: v.text, nowMs, ttlMin: cfg.verdictRetryMin });
+  state.exitWatch = null; // closed only now that the message is in the outbox
+  if (persist) { try { await persist(); } catch {} }
+  const sent = await flushOutbox({ cfg, state, fetchFn, nowMs, log, persist });
+  return { ...v, tg: sent.get(id) || { ok: false, sent: false, status: 'queued' } };
 }
 
 // ---------- exchange flows (ShieldedScan) ----------
@@ -627,7 +648,7 @@ export async function exchangeSnapshot({ fetchFn, cfg, state, nowMs, force = fal
     for (const a of j.addresses) if (a?.exchange && typeof a.address === 'string') (lists[a.exchange] ||= []).push(a.address);
     const x = {};
     for (const e of j.exchanges) {
-      if (!e?.id || !Number.isInteger(e.addresses)) continue;
+      if (!e?.id || !Number.isInteger(e.addresses) || e.addresses === 0) continue; // a venue without labelled addresses has nothing to track and must not break the others
       if ((lists[e.id]?.length ?? 0) !== e.addresses) throw new Error(`address list of ${e.id} incomplete`);
       const z = pt.exchanges?.[e.id]?.zat;
       x[e.id] = [Number.isSafeInteger(z) ? z : null, addrPrint(lists[e.id])]; // null = API "unmeasured", never 0
@@ -792,11 +813,18 @@ export async function fetchIronflow(fetchFn, cfg, nowMs) {
   }
 }
 
+// Delivery outcome (status): 'sent' = Telegram answered ok; 'failed' = it definitely did NOT send
+// (HTTP 4xx incl. 429, or the request never left: DNS/refused), safe to retry; 'unknown' = timeout,
+// 5xx or a reset after the request went out, the message may or may not exist: never resend;
+// 'skipped' = dry run / no secrets. ok/sent are kept for callers that only need a boolean.
+const NOT_SENT_CODES = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
+
 export async function sendTelegram(fetchFn, cfg, text, log = console.log) {
   if (cfg.dryRun || !cfg.tgToken || !cfg.tgChatId) {
     log(`[telegram:${cfg.dryRun ? 'dry-run' : 'no-secrets'}]\n${text}`);
-    return { ok: true, sent: false };
+    return { ok: true, sent: false, status: 'skipped' };
   }
+  const redact = (v) => String(v).split(cfg.tgToken).join('***');
   try {
     const r = await fetchFn(`https://api.telegram.org/bot${cfg.tgToken}/sendMessage`, {
       method: 'POST',
@@ -804,20 +832,77 @@ export async function sendTelegram(fetchFn, cfg, text, log = console.log) {
       body: JSON.stringify({ chat_id: cfg.tgChatId, text, parse_mode: 'HTML', disable_web_page_preview: true }),
       signal: AbortSignal.timeout(10_000),
     });
-    if (!r.ok) { log(`telegram HTTP ${r.status}`); return { ok: false, sent: false }; }
-    return { ok: true, sent: true };
+    let j = null;
+    try { j = await r.json(); } catch {}
+    if (r.ok && j?.ok !== false) return { ok: true, sent: true, status: 'sent' };
+    const unknown = r.status >= 500;
+    log(`telegram HTTP ${r.status}${j?.description ? `: ${redact(j.description)}` : ''}${unknown ? ' (outcome unknown)' : ''}`);
+    return { ok: false, sent: false, status: unknown ? 'unknown' : 'failed', httpStatus: r.status, retryAfterSec: Number(j?.parameters?.retry_after) || null };
   } catch (e) {
-    log(`telegram error: ${e?.message || e}`);
-    return { ok: false, sent: false };
+    const code = e?.cause?.code || e?.code;
+    const notSent = NOT_SENT_CODES.has(code);
+    log(`telegram error: ${redact(e?.message || e)}${code ? ` (${code})` : ''}${notSent ? '' : ' (outcome unknown)'}`);
+    return { ok: false, sent: false, status: notSent ? 'failed' : 'unknown', error: redact(e?.message || e) };
   }
 }
 
+// ---------- outbox ----------
+// A message lives in state.outbox until Telegram confirms it, so a failed send, a killed run or a
+// restart (state is carried by the Actions cache) cannot lose it. Before each attempt the entry is
+// marked 'sending' and the state is saved: a run killed mid-send leaves 'sending' behind, and that
+// outcome is unknown, so the next run reports it and does NOT resend it.
+const RUN_ID = randomUUID();
+const OUTBOX_MAX_ATTEMPTS = 8;
+
+function noteUnconfirmed(state, e, why, nowMs, log) {
+  state.unconfirmed = [...(state.unconfirmed || []), { id: e.id, kind: e.kind, atMs: nowMs, why }].slice(-5);
+  log(`::warning title=Telegram delivery unconfirmed::${e.kind} ${e.id}: ${why}`);
+}
+
+export function enqueue(state, { id, kind, text, nowMs, ttlMin }) {
+  if (state.outbox.some((e) => e.id === id)) return null;
+  const e = { id, kind, text, createdMs: nowMs, expireMs: nowMs + ttlMin * MIN, attempts: 0, nextTryMs: nowMs, status: 'queued' };
+  state.outbox.push(e);
+  return e;
+}
+
+// Tries every due entry once. Returns Map id -> last send result. Never throws.
+export async function flushOutbox({ cfg, state, fetchFn, nowMs, log = console.log, persist = async () => {} }) {
+  const results = new Map();
+  const drop = (e) => { state.outbox = state.outbox.filter((x) => x !== e); };
+  const save = async () => { try { await persist(); } catch (err) { log(`state save failed: ${err?.message || err}`); } };
+  for (const e of [...state.outbox]) {
+    if (e.status === 'sending' && e.runId !== RUN_ID) { drop(e); noteUnconfirmed(state, e, 'отправка прервана (перезапуск/отмена), исход неизвестен, повтор не делаем', nowMs, log); }
+  }
+  for (const e of [...state.outbox]) {
+    if (e.status === 'sending' || nowMs < e.nextTryMs) continue; // 'sending' of this run = still in flight
+    e.status = 'sending'; e.runId = RUN_ID; e.attempts++;
+    await save();
+    const r = await sendTelegram(fetchFn, cfg, e.text, log);
+    results.set(e.id, r);
+    if (r.status === 'sent' || r.status === 'skipped') drop(e);
+    else if (r.status === 'unknown') { drop(e); noteUnconfirmed(state, e, 'таймаут/сбой после отправки, исход неизвестен, повтор не делаем', nowMs, log); }
+    else if (e.attempts >= OUTBOX_MAX_ATTEMPTS || nowMs >= e.expireMs) {
+      drop(e);
+      state.unconfirmed = [...(state.unconfirmed || []), { id: e.id, kind: e.kind, atMs: nowMs, why: 'не доставлено' }].slice(-5);
+      log(`::warning title=Telegram message lost::${e.kind} ${e.id} not delivered after ${e.attempts} attempts`);
+    } else {
+      e.status = 'queued'; delete e.runId;
+      e.nextTryMs = nowMs + Math.max((r.retryAfterSec || 0) * 1000, Math.min(e.attempts, 5) * 30_000);
+      log(`telegram: ${e.kind} ${e.id} not delivered (attempt ${e.attempts}), retry ${fmtBkk(e.nextTryMs)}`);
+    }
+    await save();
+  }
+  return results;
+}
+
 // ---------- one tick ----------
-export async function runTick({ cfg, state, fetchFn = fetch, nowMs = Date.now(), log = console.log, tape = null }) {
+export async function runTick({ cfg, state, fetchFn = fetch, nowMs = Date.now(), log = console.log, tape = null, persist = async () => {} }) {
   const out = { gate: null, ironflowCalled: false, ironflow: null, alerts: [], added: 0, verdict: null };
   state.stats.ticks++;
+  await flushOutbox({ cfg, state, fetchFn, nowMs, log, persist }); // retry what Telegram has not confirmed yet
   if (cfg.exchangeFlows) await exchangeSnapshot({ fetchFn, cfg, state, nowMs, log });
-  if (cfg.exitVerdict) out.verdict = await checkExitWatch({ cfg, state, fetchFn, nowMs, tape, log });
+  if (cfg.exitVerdict) out.verdict = await checkExitWatch({ cfg, state, fetchFn, nowMs, tape, log, persist });
 
   let candles = [];
   try { candles = await fetchCandles(fetchFn, cfg, nowMs); }
@@ -899,9 +984,12 @@ export async function runTick({ cfg, state, fetchFn = fetch, nowMs = Date.now(),
     if (side === 'long' && !fr.fresh && !cfg.sendStale) send = false;
     const flow = send ? await takerFlow({ fetchFn, cfg, ifs, tape, kind: side, nowMs, fills: state.fills, log }) : null;
     const exRows = send ? await exchangeRows({ fetchFn, cfg, state, nowMs, fromMs: fanBefore, toMs: nowMs, label: 'fan', log }) : null;
-    const text = formatAlert(side, ep, { priceNow, cfg, credits: { remaining: ifs.remaining, limit: ifs.limit }, nowMs, flow, exRows });
+    const text = formatAlert(side, ep, { priceNow, cfg, credits: { remaining: ifs.remaining, limit: ifs.limit }, nowMs, flow, exRows, unconfirmed: send ? state.unconfirmed : null });
     if (send) {
-      const tg = await sendTelegram(fetchFn, cfg, text, log);
+      const id = `alert:${side}:${ep.breachMs}`;
+      enqueue(state, { id, kind: 'alert', text, nowMs, ttlMin: cfg.alertRetryMin });
+      state.unconfirmed = []; // shown in this alert
+      const tg = (await flushOutbox({ cfg, state, fetchFn, nowMs, log, persist })).get(id) || { ok: false, sent: false, status: 'queued' };
       state.stats.alerts++;
       out.alerts.push({ side, fresh: fr.fresh, text, tg });
       if (side === 'short' && cfg.exitVerdict) state.exitWatch = { breachMs: ep.breachMs, breachPx: ep.breachPx, untilMs: ep.breachMs + cfg.exitWatchMin * MIN };
@@ -931,12 +1019,13 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   for (let round = 1; ; round++) {
     const now = Date.now();
     try {
-      const r = await withTimeout(runTick({ cfg, state, nowMs: now, tape: feed?.tape }), cfg.tickTimeoutSec * 1000);
+      const r = await withTimeout(runTick({ cfg, state, nowMs: now, tape: feed?.tape, persist: () => saveState(cfg.statePath, state) }), cfg.tickTimeoutSec * 1000);
       const g = r.gate;
       console.log(`#${round} ${fmtBkk(now)} px=${g.priceNow ?? '—'} move=${g.movePct.toFixed(2)}% vol x${g.volRatio.toFixed(1)} gate=${g.open ? 'OPEN' : 'closed'} (${g.reason})` +
         (r.ironflowCalled ? ` ironflow=${r.ironflow.ok ? 'ok' : 'fail ' + r.ironflow.status} +${r.added} credits=${state.ironflow.remaining ?? '?'}` : '') +
-        (r.alerts.length ? ` ALERTS=${r.alerts.map((a) => a.side).join(',')}` : '') +
-        (r.verdict ? ` EXIT_VERDICT=${r.verdict.kind}` : ''));
+        (r.alerts.length ? ` ALERTS=${r.alerts.map((a) => `${a.side}:${a.tg?.status}`).join(',')}` : '') +
+        (r.verdict ? ` EXIT_VERDICT=${r.verdict.kind} tg=${r.verdict.tg?.status}` : '') +
+        (state.outbox.length ? ` OUTBOX=${state.outbox.length}` : ''));
     } catch (e) {
       console.log(`#${round} tick error: ${e?.message || e}`);
     }
