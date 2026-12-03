@@ -116,7 +116,7 @@ export function emptyState() {
     // blockedUntil: after 429 (Retry-After)
     exchanges: { v: EX_SCHEMA, snaps: [], names: {}, src: null, lastFetchMs: 0, lastAttemptMs: 0, blockedUntil: 0 },
     ironflow: { lastCallMs: 0, backoffUntilMs: 0, remaining: null, limit: null, lastError: '', calls: [] },
-    // Telegram messages not yet confirmed: {id, kind, text, createdMs, expireMs, attempts, nextTryMs, status, runId, unknowns, dup, carried, breachMs}
+    // Telegram messages not yet confirmed: {id, kind, text, createdMs, expireMs, attempts, nextTryMs, status, runId, unknowns, dup, carried, breachMs, side}
     outbox: [],
     // messages whose delivery stayed unconfirmed even after the single marked resend (or were lost): shown once in the next alert
     unconfirmed: [],
@@ -601,7 +601,7 @@ export function formatExitVerdict(w, ctx) {
 // state.outbox (see flushOutbox), never before: a failed send, a late first tick after a restart or an
 // error while building the text no longer loses it. A late verdict is still sent, marked as late.
 // Never throws.
-export async function checkExitWatch({ cfg, state, fetchFn, nowMs, tape, log, persist }) {
+export async function checkExitWatch({ cfg, state, fetchFn, nowMs, tape, log, persist, clock }) {
   const w = state.exitWatch;
   if (!w || nowMs < w.untilMs) return null;
   const lagMin = (nowMs - w.untilMs) / MIN;
@@ -626,7 +626,7 @@ export async function checkExitWatch({ cfg, state, fetchFn, nowMs, tape, log, pe
   enqueue(state, { id, kind: 'verdict', text: v.text, nowMs, ttlMin: cfg.verdictRetryMin, breachMs: w.breachMs });
   state.exitWatch = null; // closed only now that the message is in the outbox
   if (persist) { try { await persist(); } catch {} }
-  const sent = await flushOutbox({ cfg, state, fetchFn, nowMs, log, persist });
+  const sent = await flushOutbox({ cfg, state, fetchFn, nowMs, log, persist, clock });
   return { ...v, tg: sent.get(id) || { ok: false, sent: false, status: 'queued' } };
 }
 
@@ -964,6 +964,11 @@ export async function sendTelegram(fetchFn, cfg, text, log = console.log) {
 // Rules, per message id:
 //  - ttl: checked before EVERY request. An expired message is not sent: it is dropped and shown once
 //    in the next alert ("просрочен"). SEND_EXPIRED=true sends it anyway, marked "протух".
+//  - long-fan freshness (MAX_AGE_MIN, default 8): re-checked from breachMs before every send. If the
+//    age is past the limit and SEND_STALE=false, the alert is dropped ("устарел") and shown once in
+//    the next alert. SEND_STALE=true sends it marked "протух" (this is independent of the 60 s late
+//    line). Short fans and the exit verdict are not subject to this limit. First detection already
+//    uses the same SEND_STALE rule and does not enqueue a stale long fan when the flag is off.
 //  - 'failed' (provably not delivered): retried with backoff until delivered, out of attempts or ttl.
 //  - 'unknown' (request may have gone out): an ALERT is not resent (it goes stale fast, and the
 //    request probably arrived): dropped, shown once in the next alert. The exit VERDICT gets ONE
@@ -997,22 +1002,57 @@ function settleUndelivered(state, e, why, nowMs, log, title) {
   log(`::warning title=${title}::${e.kind} ${e.id}: ${why}`);
 }
 
-export function enqueue(state, { id, kind, text, nowMs, ttlMin, carried = [], breachMs = null }) {
+export function enqueue(state, { id, kind, text, nowMs, ttlMin, carried = [], breachMs = null, side = null }) {
   if (state.outbox.some((e) => e.id === id) || isDone(state, id)) return null;
-  const e = { id, kind, text, createdMs: nowMs, breachMs, expireMs: nowMs + ttlMin * MIN, attempts: 0, nextTryMs: nowMs, status: 'queued', unknowns: 0, dup: false };
+  const e = { id, kind, text, createdMs: nowMs, breachMs, side, expireMs: nowMs + ttlMin * MIN, attempts: 0, nextTryMs: nowMs, status: 'queued', unknowns: 0, dup: false };
   if (carried.length) e.carried = carried;
   state.outbox.push(e);
   return e;
 }
 
+// Long-fan freshness (MAX_AGE_MIN, default 8) is re-checked from breachMs on every outbox send.
+// Short fans and the exit verdict have their own ttl and are not subject to this limit.
+function alertSide(e) {
+  if (e.side === 'long' || e.side === 'short') return e.side;
+  return (String(e.id || '').match(/^alert:(long|short):/) || [])[1] || null;
+}
+// id is `alert:${side}:${ep.breachMs}` (see enqueue in runTick): the numeric tail is the breach
+// time, not the formation time. A cached entry from before this patch may lack breachMs; recover
+// it from the id. `verdict:${breachMs}` is also a timestamp, but long-fan freshness does not
+// apply to verdicts — only TTL. An unparseable id has no breach time: createdMs would only be a
+// lower bound on age, and we do not use it to block.
+function breachOf(e) {
+  if (Number.isFinite(e.breachMs)) return e.breachMs;
+  const m = String(e.id || '').match(/^alert:(?:long|short):(\d+)$/);
+  if (!m) return null;
+  const ts = Number(m[1]);
+  return Number.isFinite(ts) ? ts : null;
+}
+function ageMinOf(e, nowMs) {
+  const b = breachOf(e);
+  return b != null ? (nowMs - b) / MIN : null;
+}
+function isStaleLongAlert(e, nowMs, cfg) {
+  if (e.kind !== 'alert' || alertSide(e) !== 'long') return false;
+  const age = ageMinOf(e, nowMs);
+  return age != null && age > cfg.maxAgeMin;
+}
+function staleLongWhy(e, nowMs, cfg) {
+  return `устарел: прошло ${ageMinOf(e, nowMs).toFixed(1)} мин с пробоя (свежесть ≤ ${cfg.maxAgeMin} мин)`;
+}
+
 // First lines of a message that is sent late / again / after its ttl. The stored text is not touched.
-function sendPrefix(e, nowMs) {
+function sendPrefix(e, nowMs, cfg) {
   const lines = [];
   if (e.dup) lines.push(DUP_MARK);
   if (nowMs >= e.expireMs) lines.push(`⌛ протух: отправка позже срока (${Math.round((e.expireMs - e.createdMs) / MIN)} мин), данные ниже устарели`);
+  if (isStaleLongAlert(e, nowMs, cfg)) {
+    lines.push(`⌛ протух: свежесть ≤ ${cfg.maxAgeMin} мин нарушена, прошло ${ageMinOf(e, nowMs).toFixed(1)} мин с пробоя`);
+  }
   const delay = nowMs - e.createdMs;
   if (delay >= LATE_NOTE_MIN_MS) {
-    const sinceBreach = Number.isFinite(e.breachMs) ? `: с пробоя прошло ${Math.round((nowMs - e.breachMs) / MIN)} мин;` : ':';
+    const age = ageMinOf(e, nowMs);
+    const sinceBreach = age != null ? `: с пробоя прошло ${age.toFixed(1)} мин;` : ':';
     lines.push(`⏱ запоздал на ${Math.round(delay / MIN)} мин (сформирован ${fmtBkk(e.createdMs).slice(0, 5)})${sinceBreach} «прошло» и «цена сейчас» ниже — на момент формирования`);
   }
   return lines;
@@ -1033,13 +1073,18 @@ function withPrefix(lines, text, limit = TG_LIMIT) {
 }
 
 // Tries every due entry once. Returns Map id -> last send result. Never throws.
-export async function flushOutbox({ cfg, state, fetchFn, nowMs, log = console.log, persist = async () => {} }) {
+export async function flushOutbox({ cfg, state, fetchFn, nowMs, log = console.log, persist = async () => {}, clock }) {
+  // "is it time to try?" stays on the tick's nowMs. "send or drop?" and the late/stale badges use
+  // the clock, default Date.now, sampled AFTER the sending marker is saved. Tests that pass only
+  // nowMs (frozen tick time) get clock = () => nowMs so they stay deterministic; production
+  // runTick passes Date.now so a slow tick cannot treat a just-staled alert as fresh.
+  const at = clock ?? (() => nowMs);
   const results = new Map();
   const drop = (e) => { state.outbox = state.outbox.filter((x) => x !== e); markDone(state, e.id, nowMs); };
   // true = the state is on disk
   const save = async () => { try { await persist(); return true; } catch (err) { log(`state save failed: ${err?.message || err}`); return false; } };
   const ttlMin = (e) => Math.round((e.expireMs - e.createdMs) / MIN);
-  const expire = async (e, why) => { settleUndelivered(state, e, why, nowMs, log, 'Telegram message expired'); await save(); };
+  const expire = async (e, why, whenMs = nowMs) => { settleUndelivered(state, e, why, whenMs, log, 'Telegram message expired'); await save(); };
 
   // 'sending' left by another run (restart/cancel): the request may or may not have gone out.
   for (const e of [...state.outbox]) {
@@ -1056,6 +1101,8 @@ export async function flushOutbox({ cfg, state, fetchFn, nowMs, log = console.lo
   for (const e of [...state.outbox]) {
     if (e.status === 'sending') continue; // 'sending' of this run = still in flight
     if (nowMs >= e.expireMs && !cfg.sendExpired) { await expire(e, `просрочен: не отправлен за ${ttlMin(e)} мин (TTL), ждал ${Math.round((nowMs - e.createdMs) / MIN)} мин`); continue; }
+    // long-fan freshness: drop (or, with SEND_STALE, send marked) even if the retry is not due yet
+    if (isStaleLongAlert(e, nowMs, cfg) && !cfg.sendStale) { await expire(e, staleLongWhy(e, nowMs, cfg)); continue; }
     if (nowMs < e.nextTryMs) continue;
 
     e.status = 'sending'; e.runId = RUN_ID; e.attempts++;
@@ -1069,23 +1116,37 @@ export async function flushOutbox({ cfg, state, fetchFn, nowMs, log = console.lo
     }
     delete e.saveFails;
 
-    const r = await sendTelegram(fetchFn, cfg, withPrefix(sendPrefix(e, nowMs), e.text), log);
+    const t = at(); // current time, after the save: the request may go out later than the tick started
+    const rollback = () => { e.status = 'queued'; delete e.runId; e.attempts--; };
+    if (t >= e.expireMs && !cfg.sendExpired) {
+      rollback();
+      await expire(e, `просрочен: не отправлен за ${ttlMin(e)} мин (TTL), ждал ${Math.round((t - e.createdMs) / MIN)} мин`, t);
+      continue;
+    }
+    if (isStaleLongAlert(e, t, cfg) && !cfg.sendStale) {
+      rollback();
+      await expire(e, staleLongWhy(e, t, cfg), t);
+      continue;
+    }
+
+    const r = await sendTelegram(fetchFn, cfg, withPrefix(sendPrefix(e, t, cfg), e.text), log);
     results.set(e.id, r);
+    const after = at(); // current time AFTER the response: retry_after and delays count from here, not from the tick start
     if (r.status === 'sent' || r.status === 'skipped') drop(e);
     else if (r.status === 'unknown') {
       e.unknowns = (e.unknowns || 0) + 1;
       if (!RESEND_ON_UNKNOWN.has(e.kind)) settleUndelivered(state, e, 'исход неизвестен (запрос отправлен, ответ не получен), повтор не делаем: мог дойти', nowMs, log, 'Telegram delivery unconfirmed');
       else if (e.unknowns >= 2) settleUndelivered(state, e, 'исход неизвестен даже после повтора (мог дойти, мог нет), больше не повторяем', nowMs, log, 'Telegram delivery unconfirmed');
       else {
-        e.dup = true; e.status = 'queued'; delete e.runId; e.nextTryMs = nowMs + UNKNOWN_RETRY_DELAY_MS;
+        e.dup = true; e.status = 'queued'; delete e.runId; e.nextTryMs = after + UNKNOWN_RETRY_DELAY_MS;
         log(`telegram: ${e.kind} ${e.id} outcome unknown, one marked resend ${fmtBkk(e.nextTryMs)}`);
       }
     } else if (e.attempts >= OUTBOX_MAX_ATTEMPTS) {
       settleUndelivered(state, e, e.dup ? 'не доставлено (первая отправка с неизвестным исходом, повторы не прошли)' : 'не доставлено', nowMs, log, 'Telegram message lost');
     } else {
       e.status = 'queued'; delete e.runId;
-      e.nextTryMs = nowMs + Math.max((r.retryAfterSec || 0) * 1000, Math.min(e.attempts, 5) * 30_000);
-      if (e.nextTryMs >= e.expireMs && !cfg.sendExpired) settleUndelivered(state, e, `просрочен: не доставлено, следующая попытка позже срока (TTL ${ttlMin(e)} мин)`, nowMs, log, 'Telegram message expired');
+      e.nextTryMs = after + Math.max((r.retryAfterSec || 0) * 1000, Math.min(e.attempts, 5) * 30_000);
+      if (e.nextTryMs >= e.expireMs && !cfg.sendExpired) settleUndelivered(state, e, `просрочен: не доставлено, следующая попытка позже срока (TTL ${ttlMin(e)} мин)`, after, log, 'Telegram message expired');
       else log(`telegram: ${e.kind} ${e.id} not delivered (attempt ${e.attempts}), retry ${fmtBkk(e.nextTryMs)}`);
     }
     await save();
@@ -1094,12 +1155,19 @@ export async function flushOutbox({ cfg, state, fetchFn, nowMs, log = console.lo
 }
 
 // ---------- one tick ----------
-export async function runTick({ cfg, state, fetchFn = fetch, nowMs = Date.now(), log = console.log, tape = null, persist = async () => {} }) {
+export async function runTick({ cfg, state, fetchFn = fetch, nowMs, log = console.log, tape = null, persist = async () => {}, clock } = {}) {
+  const tickNow = nowMs ?? Date.now();
+  // Send-time checks use `clock`, default Date.now in production (main passes it explicitly,
+  // because it also passes a frozen nowMs for the rest of the tick). Tests that pass only nowMs
+  // keep a frozen clock so fixtures stay deterministic.
+  const tickClock = clock ?? (nowMs != null ? () => tickNow : Date.now);
+  nowMs = tickNow;
+
   const out = { gate: null, ironflowCalled: false, ironflow: null, alerts: [], added: 0, verdict: null };
   state.stats.ticks++;
-  await flushOutbox({ cfg, state, fetchFn, nowMs, log, persist }); // retry what Telegram has not confirmed yet
+  await flushOutbox({ cfg, state, fetchFn, nowMs, log, persist, clock: tickClock }); // retry what Telegram has not confirmed yet
   if (cfg.exchangeFlows) await exchangeSnapshot({ fetchFn, cfg, state, nowMs, log });
-  if (cfg.exitVerdict) out.verdict = await checkExitWatch({ cfg, state, fetchFn, nowMs, tape, log, persist });
+  if (cfg.exitVerdict) out.verdict = await checkExitWatch({ cfg, state, fetchFn, nowMs, tape, log, persist, clock: tickClock });
 
   let candles = [];
   try { candles = await fetchCandles(fetchFn, cfg, nowMs); }
@@ -1185,8 +1253,8 @@ export async function runTick({ cfg, state, fetchFn = fetch, nowMs = Date.now(),
     if (send) {
       const id = `alert:${side}:${ep.breachMs}`;
       // the "undelivered earlier" lines now travel inside this alert; if it is lost too they come back
-      if (enqueue(state, { id, kind: 'alert', text, nowMs, ttlMin: cfg.alertRetryMin, carried: state.unconfirmed, breachMs: ep.breachMs })) state.unconfirmed = [];
-      const tg = (await flushOutbox({ cfg, state, fetchFn, nowMs, log, persist })).get(id) || { ok: false, sent: false, status: 'queued' };
+      if (enqueue(state, { id, kind: 'alert', text, nowMs, ttlMin: cfg.alertRetryMin, carried: state.unconfirmed, breachMs: ep.breachMs, side })) state.unconfirmed = [];
+      const tg = (await flushOutbox({ cfg, state, fetchFn, nowMs, log, persist, clock: tickClock })).get(id) || { ok: false, sent: false, status: 'queued' };
       state.stats.alerts++;
       out.alerts.push({ side, fresh: fr.fresh, text, tg });
       if (side === 'short' && cfg.exitVerdict) state.exitWatch = { breachMs: ep.breachMs, breachPx: ep.breachPx, untilMs: ep.breachMs + cfg.exitWatchMin * MIN };
@@ -1216,7 +1284,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   for (let round = 1; ; round++) {
     const now = Date.now();
     try {
-      const r = await withTimeout(runTick({ cfg, state, nowMs: now, tape: feed?.tape, persist: () => saveState(cfg.statePath, state) }), cfg.tickTimeoutSec * 1000);
+      const r = await withTimeout(runTick({ cfg, state, nowMs: now, tape: feed?.tape, persist: () => saveState(cfg.statePath, state), clock: Date.now }), cfg.tickTimeoutSec * 1000);
       const g = r.gate;
       console.log(`#${round} ${fmtBkk(now)} px=${g.priceNow ?? '—'} move=${g.movePct.toFixed(2)}% vol x${g.volRatio.toFixed(1)} gate=${g.open ? 'OPEN' : 'closed'} (${g.reason})` +
         (r.ironflowCalled ? ` ironflow=${r.ironflow.ok ? 'ok' : 'fail ' + r.ironflow.status} +${r.added} credits=${state.ironflow.remaining ?? '?'}` : '') +
