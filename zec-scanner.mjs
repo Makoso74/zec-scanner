@@ -25,6 +25,8 @@
 import { readFile, writeFile, rename } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
 
 const MIN = 60_000;
 const HL_URL = 'https://api.hyperliquid.xyz/info';
@@ -67,7 +69,7 @@ export function loadConfig(env = process.env) {
     episodeCooldownMin: num('EPISODE_COOLDOWN_MIN', 20),
     exitWatchMin: num('EXIT_WATCH_MIN', 60),
     exitVerdict: flag('EXIT_VERDICT', true), // verdict message at the end of the exit watch
-    alertRetryMin: num('ALERT_RETRY_MIN', 30), // a fan alert that Telegram definitely rejected is retried this long
+    alertRetryMin: num('ALERT_RETRY_MIN', 30), // a queued fan alert is retried this long (ttl); after it the alert is dropped and reported in the next alert
     verdictRetryMin: num('VERDICT_RETRY_MIN', 360), // same for the exit verdict (it stays useful much longer)
     exitNeutralZec: num('EXIT_NEUTRAL_ZEC', 50), // |taker net| below this -> "нейтрально"
     exchangeFlows: flag('EXCHANGE_FLOWS', true), // ShieldedScan exchange balance snapshots + line in alerts
@@ -84,6 +86,7 @@ export function loadConfig(env = process.env) {
     takerStrongRatio: num('TAKER_STRONG_RATIO', 0.5), // total net >= ratio x top-group net -> "сильно"
     takerWhaleShare: num('TAKER_WHALE_SHARE', 0.35), // largest wallet > share of top-group net -> one whale
     takerIronflowMinZec: num('TAKER_IRONFLOW_MIN_ZEC', 300), // free aggressor delta >= this in the alert's direction -> Ironflow SQL
+    sendExpired: flag('SEND_EXPIRED', false), // true = a queued message past its ttl is still sent, marked "протух" (default: dropped, reported in the next alert)
     sendStale: flag('SEND_STALE', true), // false = stale/bounced long fans are only logged
     dryRun: flag('DRY_RUN', false),
     ironflowKey: env.IRONFLOW_API_KEY || '',
@@ -113,10 +116,12 @@ export function emptyState() {
     // blockedUntil: after 429 (Retry-After)
     exchanges: { v: EX_SCHEMA, snaps: [], names: {}, src: null, lastFetchMs: 0, lastAttemptMs: 0, blockedUntil: 0 },
     ironflow: { lastCallMs: 0, backoffUntilMs: 0, remaining: null, limit: null, lastError: '', calls: [] },
-    // Telegram messages not yet confirmed: {id, kind, text, createdMs, expireMs, attempts, nextTryMs, status, runId}
+    // Telegram messages not yet confirmed: {id, kind, text, createdMs, expireMs, attempts, nextTryMs, status, runId, unknowns, dup, carried, breachMs}
     outbox: [],
-    // messages whose delivery outcome is unknown (timeout, killed mid-send): never resent, shown in the next alert
+    // messages whose delivery stayed unconfirmed even after the single marked resend (or were lost): shown once in the next alert
     unconfirmed: [],
+    // ids of settled messages {id, atMs}: the same id is never queued twice
+    doneIds: [],
     stats: { ticks: 0, ironflowCalls: 0, alerts: 0 },
   };
 }
@@ -137,6 +142,7 @@ export async function loadState(path) {
       fills: Array.isArray(s.fills) ? s.fills : [],
       outbox: Array.isArray(s.outbox) ? s.outbox : [],
       unconfirmed: Array.isArray(s.unconfirmed) ? s.unconfirmed : [],
+      doneIds: Array.isArray(s.doneIds) ? s.doneIds : [],
     };
   } catch {
     return emptyState();
@@ -308,6 +314,14 @@ export function renderMessage(human, stats, limit = TG_LIMIT) {
 
 const cap = (t) => t.charAt(0).toUpperCase() + t.slice(1);
 const absZec = (v) => fmtZec(Math.abs(v)).replace('+', '');
+// 1 кошелёк, 2 кошелька, 5 кошельков (and 21 / 22 / 25).
+function walletWord(n) {
+  const m = Math.abs(n) % 100, d = m % 10;
+  if (m > 10 && m < 20) return 'кошельков';
+  if (d === 1) return 'кошелёк';
+  if (d >= 2 && d <= 4) return 'кошелька';
+  return 'кошельков';
+}
 const fmtCredits = (c) => (c?.remaining == null ? 'остаток неизвестен' : `${c.remaining}${c.limit ? `/${c.limit}` : ''}`);
 const nowRow = (nowMs) => ['время', `${fmtBkk(nowMs, true)} (UTC+7)`];
 
@@ -377,8 +391,22 @@ export function parseTakerFlow(j) {
   return Object.values(f).every(Number.isFinite) ? f : null;
 }
 
-// Taker flow -> one human line (sign spelled out in words) + stats rows. kind: fan side
+// Taker flow -> human line(s) (sign spelled out in words) + stats rows. kind: fan side
 // ('short' -> longs are counted, 'long' -> shorts).
+// Ironflow breakdown is net (open − close) per wallet, not gross opens. The header spells the
+// overall net in words; a second line gives the top / rest / total figures, all as net.
+export function formatTakerNetLine(f, cfg, pos) {
+  const thr = `≥ +${cfg.takerTopMinZec} ZEC`;
+  const parts = [];
+  if (f.topN > 0) parts.push(`${f.topN} ${walletWord(f.topN)} ${thr}: ${fmtZec(f.topNet)}`);
+  else parts.push(`кошельков ${thr} нет`);
+  const restKnown = Number.isFinite(Number(f.wallets)) && Number.isFinite(Number(f.topN));
+  const restVal = fmtZec(Number.isFinite(Number(f.restNet)) ? f.restNet : 0);
+  parts.push(restKnown ? `остальные ${Number(f.wallets) - Number(f.topN)}: ${restVal}` : `остальные: ${restVal}`);
+  parts.push(`всего: ${fmtZec(f.total)} ZEC`);
+  return `${pos} тейкеров, нетто (открыли − закрыли): ${parts.join('; ')}`;
+}
+
 export function formatTakerFlow(f, cfg, kind = f.kind) {
   if (f.mode === 'agg') {
     const words = f.delta < 0 ? `Тейкеры продают: продаж на ${absZec(f.delta)} ZEC больше, чем покупок`
@@ -390,7 +418,8 @@ export function formatTakerFlow(f, cfg, kind = f.kind) {
   }
   const pos = kind === 'short' ? 'лонги' : 'шорты', posGen = kind === 'short' ? 'лонгов' : 'шортов';
   const stats = [['тейкеры источник', `Ironflow (${pos}, откр.−закр.)`]];
-  if (!f.wallets) {
+  const empty = f.wallets === 0 || (f.wallets == null && !(f.topN) && !f.total && !f.restNet);
+  if (empty) {
     stats.push(['тейкеры дельта', '0 ZEC'], ['тейкеры оценка', 'чистых открытий/закрытий нет']);
     return { human: `Тейкеры: чистых открытий и закрытий ${posGen} нет`, stats };
   }
@@ -398,16 +427,14 @@ export function formatTakerFlow(f, cfg, kind = f.kind) {
     : f.topN > 0 && f.total >= cfg.takerStrongRatio * f.topNet ? 'сильно' : 'слабо';
   const words = f.total > 0 ? `открыли на ${absZec(f.total)} ZEC больше, чем закрыли` : f.total < 0 ? `закрыли на ${absZec(f.total)} ZEC больше, чем открыли` : 'открыли столько же, сколько закрыли';
   const markHuman = f.total <= 0 ? 'притока нет' : `приток ${mark === 'сильно' ? 'сильный' : 'слабый'}`;
-  const rest = f.restNet > 0 ? `остальные открыли ${absZec(f.restNet)}` : f.restNet < 0 ? `остальные закрыли ${absZec(f.restNet)}` : 'остальные 0';
-  const groups = f.topN > 0 ? `${f.topN} кош. открыли ${absZec(f.topNet)}, ${rest}` : 'крупных открытий нет';
-  stats.push(['тейкеры дельта', `${fmtZec(f.total)} ZEC`], ['тейкеры оценка', mark], ['тейкеры кошельков', String(f.wallets)]);
-  stats.push([`кошельки ≥ +${cfg.takerTopMinZec} ZEC`, f.topN > 0 ? `${f.topN} · ${fmtZec(f.topNet)} ZEC` : 'нет']);
-  if (f.topN > 0) stats.push(['остальные кошельки', `${fmtZec(f.restNet)} ZEC`]);
+  const net = formatTakerNetLine(f, cfg, pos);
+  stats.push(['тейкеры оценка', mark]);
+  if (f.wallets != null && f.wallets !== '') stats.push(['тейкеры кошельков', String(f.wallets)]);
   if (f.topN > 0 && f.topNet > 0) {
     const share = f.topMax / f.topNet;
     stats.push(['доля кита', `${(share * 100).toFixed(1)}% нетто группы${share > cfg.takerWhaleShare ? ' (держится на одном ките)' : ''}`]);
   }
-  return { human: `${cap(pos)} тейкеров: ${words} — ${markHuman} · ${groups}`, stats };
+  return { human: `${cap(pos)} тейкеров: ${words} — ${markHuman}\n${net}`, stats };
 }
 
 // Never throws: any failure -> null, the alert goes out without these lines.
@@ -596,7 +623,7 @@ export async function checkExitWatch({ cfg, state, fetchFn, nowMs, tape, log, pe
   }
   if (state.exitWatch !== w) return null; // an abandoned (timed-out) tick already handled this window
   const id = `verdict:${w.breachMs}`;
-  enqueue(state, { id, kind: 'verdict', text: v.text, nowMs, ttlMin: cfg.verdictRetryMin });
+  enqueue(state, { id, kind: 'verdict', text: v.text, nowMs, ttlMin: cfg.verdictRetryMin, breachMs: w.breachMs });
   state.exitWatch = null; // closed only now that the message is in the outbox
   if (persist) { try { await persist(); } catch {} }
   const sent = await flushOutbox({ cfg, state, fetchFn, nowMs, log, persist });
@@ -813,11 +840,84 @@ export async function fetchIronflow(fetchFn, cfg, nowMs) {
   }
 }
 
-// Delivery outcome (status): 'sent' = Telegram answered ok; 'failed' = it definitely did NOT send
-// (HTTP 4xx incl. 429, or the request never left: DNS/refused), safe to retry; 'unknown' = timeout,
-// 5xx or a reset after the request went out, the message may or may not exist: never resend;
-// 'skipped' = dry run / no secrets. ok/sent are kept for callers that only need a boolean.
+// ---------- Telegram delivery ----------
+// Delivery outcome (status):
+//  'sent'    = Telegram answered 2xx with a COMPLETE JSON body, ok === true and result.message_id;
+//  'failed'  = PROVEN not delivered: HTTP 4xx (incl. 429), or the request could not have left this
+//              machine because the connection was never established (DNS/connect/TLS error or
+//              timeout BEFORE the socket was ready: no application byte is written before that);
+//  'unknown' = everything else: any error/timeout after the socket became ready (the request may be
+//              fully or partly written; "finish" proves nothing about what Telegram received),
+//              HTTP 5xx / 1xx / 3xx, a 2xx with a cut-off, unreadable or ok/message_id-less body;
+//  'skipped' = dry run / no secrets. ok/sent are kept for callers that only need a boolean.
+//
+// Production path: node:https with observed stages. The fetch path (a substituted fetchFn: tests)
+// classifies by the error's cause chain and is conservative: anything not provably pre-connect is 'unknown'.
+const NATIVE_FETCH = globalThis.fetch;
 const NOT_SENT_CODES = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
+const TG_CONNECT_TIMEOUT_MS = 8_000; // DNS + TCP + TLS handshake; failing here = nothing was written = not sent
+const TG_RESPONSE_TIMEOUT_MS = 20_000; // from "socket ready" until the answer is complete; failing here = unknown
+export const DUP_MARK = '⚠️ повтор: возможен дубль (исход предыдущей отправки неизвестен)';
+
+// POST with stage tracking. Resolves {status, text, complete} once Telegram answered (complete =
+// the whole body arrived); rejects with an error carrying .stage = 'connect' (socket not ready: no
+// request byte can have been sent) | 'response' (socket ready: the request may have been written).
+export function httpPost(url, body, { connectMs = TG_CONNECT_TIMEOUT_MS, responseMs = TG_RESPONSE_TIMEOUT_MS } = {}) {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    let ready = false;
+    let res = null;
+    let timer = null;
+    let req = null;
+    const chunks = [];
+    let size = 0;
+    const settle = (fn, v) => { if (done) return; done = true; clearTimeout(timer); fn(v); };
+    const answered = () => settle(resolve, { status: res.statusCode, text: Buffer.concat(chunks).toString('utf8'), complete: !!res.complete && !res.aborted });
+    const fail = (err) => { err.stage = ready ? 'response' : 'connect'; settle(reject, err); };
+    const arm = (ms, label) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (res) return answered(); // headers arrived, body stalled: complete = false
+        const err = new Error(`${label} timeout ${ms} ms`);
+        err.code = ready ? 'TG_RESPONSE_TIMEOUT' : 'TG_CONNECT_TIMEOUT';
+        fail(err);
+        req?.destroy();
+      }, ms);
+    };
+    try {
+      const u = new URL(url);
+      const tls = u.protocol !== 'http:';
+      const payload = Buffer.from(body);
+      req = (tls ? https : http).request({
+        hostname: u.hostname, port: u.port || undefined, path: u.pathname + u.search, method: 'POST',
+        agent: false, // one fresh connection: a reused stale keep-alive socket would blur the stages
+        headers: { 'content-type': 'application/json', 'content-length': payload.length, 'user-agent': USER_AGENT },
+      }, (r) => {
+        res = r;
+        r.on('data', (c) => { size += c.length; if (size <= 65_536) chunks.push(c); });
+        r.on('end', answered);
+        r.on('aborted', answered);
+        r.on('close', answered);
+        r.on('error', answered);
+      });
+      // TLS: nothing but the handshake crosses the wire before 'secureConnect'.
+      const onReady = () => { ready = true; if (!done) arm(responseMs, 'response'); };
+      req.on('socket', (sock) => sock.once(tls ? 'secureConnect' : 'connect', onReady));
+      req.on('error', fail);
+      arm(connectMs, 'connect');
+      req.end(payload);
+    } catch (e) { fail(e); }
+  });
+}
+
+// Every leaf error of a fetch failure (cause chain, AggregateError.errors[]) is a pre-connect failure.
+function neverConnected(e, depth = 0) {
+  if (!e || depth > 4) return false;
+  if (Array.isArray(e.errors) && e.errors.length) return e.errors.every((x) => neverConnected(x, depth + 1));
+  if (NOT_SENT_CODES.has(e.code) || e.syscall === 'connect' || e.syscall === 'getaddrinfo') return true;
+  return e.cause ? neverConnected(e.cause, depth + 1) : false;
+}
+const errCode = (e) => e?.cause?.code || e?.code || e?.cause?.errors?.[0]?.code || e?.errors?.[0]?.code;
 
 export async function sendTelegram(fetchFn, cfg, text, log = console.log) {
   if (cfg.dryRun || !cfg.tgToken || !cfg.tgChatId) {
@@ -825,71 +925,168 @@ export async function sendTelegram(fetchFn, cfg, text, log = console.log) {
     return { ok: true, sent: false, status: 'skipped' };
   }
   const redact = (v) => String(v).split(cfg.tgToken).join('***');
+  const url = `${cfg.tgApiUrl || 'https://api.telegram.org'}/bot${cfg.tgToken}/sendMessage`;
+  const body = JSON.stringify({ chat_id: cfg.tgChatId, text, parse_mode: 'HTML', disable_web_page_preview: true });
   try {
-    const r = await fetchFn(`https://api.telegram.org/bot${cfg.tgToken}/sendMessage`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ chat_id: cfg.tgChatId, text, parse_mode: 'HTML', disable_web_page_preview: true }),
-      signal: AbortSignal.timeout(10_000),
-    });
-    let j = null;
-    try { j = await r.json(); } catch {}
-    if (r.ok && j?.ok !== false) return { ok: true, sent: true, status: 'sent' };
-    const unknown = r.status >= 500;
-    log(`telegram HTTP ${r.status}${j?.description ? `: ${redact(j.description)}` : ''}${unknown ? ' (outcome unknown)' : ''}`);
-    return { ok: false, sent: false, status: unknown ? 'unknown' : 'failed', httpStatus: r.status, retryAfterSec: Number(j?.parameters?.retry_after) || null };
+    let httpStatus; let j = null; let complete = true;
+    if (fetchFn === NATIVE_FETCH) {
+      const r = await httpPost(url, body, { connectMs: cfg.tgConnectTimeoutMs, responseMs: cfg.tgResponseTimeoutMs });
+      httpStatus = r.status; complete = r.complete;
+      try { j = JSON.parse(r.text); } catch {}
+    } else {
+      const r = await fetchFn(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body, signal: AbortSignal.timeout(TG_CONNECT_TIMEOUT_MS + TG_RESPONSE_TIMEOUT_MS) });
+      httpStatus = r.status;
+      try { j = await r.json(); } catch { complete = false; }
+    }
+    if (httpStatus >= 200 && httpStatus < 300) {
+      const mid = j?.result?.message_id;
+      if (complete && j?.ok === true && mid != null) return { ok: true, sent: true, status: 'sent', messageId: mid };
+      log(`telegram HTTP ${httpStatus}: reply ${complete ? 'has no ok/message_id' : 'cut off or unreadable'} (outcome unknown)`);
+      return { ok: false, sent: false, status: 'unknown', httpStatus, error: 'reply not confirmed' };
+    }
+    const failed = httpStatus >= 400 && httpStatus < 500; // Telegram rejected the request
+    log(`telegram HTTP ${httpStatus}${j?.description ? `: ${redact(j.description)}` : ''}${failed ? '' : ' (outcome unknown)'}`);
+    return { ok: false, sent: false, status: failed ? 'failed' : 'unknown', httpStatus, retryAfterSec: Number(j?.parameters?.retry_after) || null };
   } catch (e) {
-    const code = e?.cause?.code || e?.code;
-    const notSent = NOT_SENT_CODES.has(code);
-    log(`telegram error: ${redact(e?.message || e)}${code ? ` (${code})` : ''}${notSent ? '' : ' (outcome unknown)'}`);
-    return { ok: false, sent: false, status: notSent ? 'failed' : 'unknown', error: redact(e?.message || e) };
+    const code = errCode(e);
+    const notSent = e?.stage ? e.stage === 'connect' : neverConnected(e);
+    const stage = e?.stage || (notSent ? 'connect' : 'unknown');
+    log(`telegram error: ${redact(e?.message || e)}${code ? ` (${code})` : ''} [stage: ${stage}, ${notSent ? 'not sent, will retry' : 'outcome unknown'}]`);
+    return { ok: false, sent: false, status: notSent ? 'failed' : 'unknown', stage, error: redact(e?.message || e) };
   }
 }
 
 // ---------- outbox ----------
 // A message lives in state.outbox until Telegram confirms it, so a failed send, a killed run or a
-// restart (state is carried by the Actions cache) cannot lose it. Before each attempt the entry is
-// marked 'sending' and the state is saved: a run killed mid-send leaves 'sending' behind, and that
-// outcome is unknown, so the next run reports it and does NOT resend it.
+// restart (state is carried by the Actions cache) cannot lose it. Before each request the entry is
+// marked 'sending' and the state is saved; if that save fails the request is NOT made.
+//
+// Rules, per message id:
+//  - ttl: checked before EVERY request. An expired message is not sent: it is dropped and shown once
+//    in the next alert ("просрочен"). SEND_EXPIRED=true sends it anyway, marked "протух".
+//  - 'failed' (provably not delivered): retried with backoff until delivered, out of attempts or ttl.
+//  - 'unknown' (request may have gone out): an ALERT is not resent (it goes stale fast, and the
+//    request probably arrived): dropped, shown once in the next alert. The exit VERDICT gets ONE
+//    resend marked DUP_MARK (losing it is worse than a duplicate); a second unknown ends it.
+//    Telegram has no idempotency key: a duplicate is possible exactly there.
+//  - a run killed mid-send leaves 'sending': same rules as 'unknown'.
+//  - a late send gets a first line saying how late it is; the stored text stays clean.
+//  - a delivered message leaves no trace; state.doneIds stops the same id from being queued again.
 const RUN_ID = randomUUID();
 const OUTBOX_MAX_ATTEMPTS = 8;
+const UNKNOWN_RETRY_DELAY_MS = 20_000;
+const SAVE_RETRY_DELAY_MS = 30_000;
+const SAVE_FAIL_WARN_AT = 8;
+const LATE_NOTE_MIN_MS = 60_000;
+const RESEND_ON_UNKNOWN = new Set(['verdict']);
+const DONE_IDS_MAX = 200;
 
-function noteUnconfirmed(state, e, why, nowMs, log) {
-  state.unconfirmed = [...(state.unconfirmed || []), { id: e.id, kind: e.kind, atMs: nowMs, why }].slice(-5);
-  log(`::warning title=Telegram delivery unconfirmed::${e.kind} ${e.id}: ${why}`);
+const isDone = (state, id) => (state.doneIds || []).some((d) => d.id === id);
+function markDone(state, id, nowMs) {
+  state.doneIds = [...(state.doneIds || []).filter((d) => d.id !== id), { id, atMs: nowMs }].slice(-DONE_IDS_MAX);
 }
 
-export function enqueue(state, { id, kind, text, nowMs, ttlMin }) {
-  if (state.outbox.some((e) => e.id === id)) return null;
-  const e = { id, kind, text, createdMs: nowMs, expireMs: nowMs + ttlMin * MIN, attempts: 0, nextTryMs: nowMs, status: 'queued' };
+// The message is finished without confirmed delivery: drop it, report once, and give back the
+// "undelivered earlier" lines it was carrying (they were never shown).
+function settleUndelivered(state, e, why, nowMs, log, title) {
+  state.outbox = state.outbox.filter((x) => x !== e);
+  markDone(state, e.id, nowMs);
+  const seen = new Set();
+  state.unconfirmed = [...(state.unconfirmed || []), ...(e.carried || []), { id: e.id, kind: e.kind, atMs: nowMs, why }]
+    .filter((u) => (seen.has(u.id) ? false : seen.add(u.id))).slice(-5);
+  log(`::warning title=${title}::${e.kind} ${e.id}: ${why}`);
+}
+
+export function enqueue(state, { id, kind, text, nowMs, ttlMin, carried = [], breachMs = null }) {
+  if (state.outbox.some((e) => e.id === id) || isDone(state, id)) return null;
+  const e = { id, kind, text, createdMs: nowMs, breachMs, expireMs: nowMs + ttlMin * MIN, attempts: 0, nextTryMs: nowMs, status: 'queued', unknowns: 0, dup: false };
+  if (carried.length) e.carried = carried;
   state.outbox.push(e);
   return e;
+}
+
+// First lines of a message that is sent late / again / after its ttl. The stored text is not touched.
+function sendPrefix(e, nowMs) {
+  const lines = [];
+  if (e.dup) lines.push(DUP_MARK);
+  if (nowMs >= e.expireMs) lines.push(`⌛ протух: отправка позже срока (${Math.round((e.expireMs - e.createdMs) / MIN)} мин), данные ниже устарели`);
+  const delay = nowMs - e.createdMs;
+  if (delay >= LATE_NOTE_MIN_MS) {
+    const sinceBreach = Number.isFinite(e.breachMs) ? `: с пробоя прошло ${Math.round((nowMs - e.breachMs) / MIN)} мин;` : ':';
+    lines.push(`⏱ запоздал на ${Math.round(delay / MIN)} мин (сформирован ${fmtBkk(e.createdMs).slice(0, 5)})${sinceBreach} «прошло» и «цена сейчас» ниже — на момент формирования`);
+  }
+  return lines;
+}
+
+// prefix + text within the Telegram limit: stats rows (never the head) are cut from the end.
+function withPrefix(lines, text, limit = TG_LIMIT) {
+  if (!lines.length) return text;
+  const pre = `${lines.join('\n')}\n`;
+  if (pre.length + text.length <= limit) return pre + text;
+  const m = text.match(/^([\s\S]*?<blockquote expandable>)([\s\S]*)(<\/blockquote>)$/);
+  if (!m) return (pre + text).slice(0, limit - 1).replace(/&[a-z]*$/, '') + '…';
+  const rows = m[2].split('\n');
+  let n = rows.length;
+  const build = () => pre + m[1] + [...rows.slice(0, n), `урезано: ${rows.length - n} строк`].join('\n') + m[3];
+  while (n > 0 && build().length > limit) n--;
+  return build();
 }
 
 // Tries every due entry once. Returns Map id -> last send result. Never throws.
 export async function flushOutbox({ cfg, state, fetchFn, nowMs, log = console.log, persist = async () => {} }) {
   const results = new Map();
-  const drop = (e) => { state.outbox = state.outbox.filter((x) => x !== e); };
-  const save = async () => { try { await persist(); } catch (err) { log(`state save failed: ${err?.message || err}`); } };
+  const drop = (e) => { state.outbox = state.outbox.filter((x) => x !== e); markDone(state, e.id, nowMs); };
+  // true = the state is on disk
+  const save = async () => { try { await persist(); return true; } catch (err) { log(`state save failed: ${err?.message || err}`); return false; } };
+  const ttlMin = (e) => Math.round((e.expireMs - e.createdMs) / MIN);
+  const expire = async (e, why) => { settleUndelivered(state, e, why, nowMs, log, 'Telegram message expired'); await save(); };
+
+  // 'sending' left by another run (restart/cancel): the request may or may not have gone out.
   for (const e of [...state.outbox]) {
-    if (e.status === 'sending' && e.runId !== RUN_ID) { drop(e); noteUnconfirmed(state, e, 'отправка прервана (перезапуск/отмена), исход неизвестен, повтор не делаем', nowMs, log); }
+    if (e.status !== 'sending' || e.runId === RUN_ID) continue;
+    e.unknowns = (e.unknowns || 0) + 1;
+    if (!RESEND_ON_UNKNOWN.has(e.kind)) settleUndelivered(state, e, 'отправка прервана (перезапуск/отмена), исход неизвестен, повтор не делаем', nowMs, log, 'Telegram delivery unconfirmed');
+    else if (e.unknowns >= 2) settleUndelivered(state, e, 'отправка прервана (перезапуск/отмена) дважды, исход неизвестен, больше не повторяем', nowMs, log, 'Telegram delivery unconfirmed');
+    else {
+      e.dup = true; e.status = 'queued'; delete e.runId; e.nextTryMs = nowMs;
+      log(`::warning title=Telegram send interrupted::${e.kind} ${e.id}: outcome unknown, one marked resend`);
+    }
   }
+
   for (const e of [...state.outbox]) {
-    if (e.status === 'sending' || nowMs < e.nextTryMs) continue; // 'sending' of this run = still in flight
+    if (e.status === 'sending') continue; // 'sending' of this run = still in flight
+    if (nowMs >= e.expireMs && !cfg.sendExpired) { await expire(e, `просрочен: не отправлен за ${ttlMin(e)} мин (TTL), ждал ${Math.round((nowMs - e.createdMs) / MIN)} мин`); continue; }
+    if (nowMs < e.nextTryMs) continue;
+
     e.status = 'sending'; e.runId = RUN_ID; e.attempts++;
-    await save();
-    const r = await sendTelegram(fetchFn, cfg, e.text, log);
+    if (!(await save())) { // no saved marker, no request: a restart could not tell "sent" from "not sent"
+      e.status = 'queued'; delete e.runId; e.attempts--;
+      e.saveFails = (e.saveFails || 0) + 1;
+      e.nextTryMs = nowMs + SAVE_RETRY_DELAY_MS;
+      log(`::warning title=Telegram state not saved::${e.kind} ${e.id}: не удалось сохранить состояние (sending), запрос не делаю, повтор ${fmtBkk(e.nextTryMs)}`);
+      if (e.saveFails >= SAVE_FAIL_WARN_AT) log(`::warning title=Telegram state not saved::${e.kind} ${e.id}: ${e.saveFails} неудач сохранения подряд, сообщение не отправляется, пока состояние не сохранится`);
+      continue;
+    }
+    delete e.saveFails;
+
+    const r = await sendTelegram(fetchFn, cfg, withPrefix(sendPrefix(e, nowMs), e.text), log);
     results.set(e.id, r);
     if (r.status === 'sent' || r.status === 'skipped') drop(e);
-    else if (r.status === 'unknown') { drop(e); noteUnconfirmed(state, e, 'таймаут/сбой после отправки, исход неизвестен, повтор не делаем', nowMs, log); }
-    else if (e.attempts >= OUTBOX_MAX_ATTEMPTS || nowMs >= e.expireMs) {
-      drop(e);
-      state.unconfirmed = [...(state.unconfirmed || []), { id: e.id, kind: e.kind, atMs: nowMs, why: 'не доставлено' }].slice(-5);
-      log(`::warning title=Telegram message lost::${e.kind} ${e.id} not delivered after ${e.attempts} attempts`);
+    else if (r.status === 'unknown') {
+      e.unknowns = (e.unknowns || 0) + 1;
+      if (!RESEND_ON_UNKNOWN.has(e.kind)) settleUndelivered(state, e, 'исход неизвестен (запрос отправлен, ответ не получен), повтор не делаем: мог дойти', nowMs, log, 'Telegram delivery unconfirmed');
+      else if (e.unknowns >= 2) settleUndelivered(state, e, 'исход неизвестен даже после повтора (мог дойти, мог нет), больше не повторяем', nowMs, log, 'Telegram delivery unconfirmed');
+      else {
+        e.dup = true; e.status = 'queued'; delete e.runId; e.nextTryMs = nowMs + UNKNOWN_RETRY_DELAY_MS;
+        log(`telegram: ${e.kind} ${e.id} outcome unknown, one marked resend ${fmtBkk(e.nextTryMs)}`);
+      }
+    } else if (e.attempts >= OUTBOX_MAX_ATTEMPTS) {
+      settleUndelivered(state, e, e.dup ? 'не доставлено (первая отправка с неизвестным исходом, повторы не прошли)' : 'не доставлено', nowMs, log, 'Telegram message lost');
     } else {
       e.status = 'queued'; delete e.runId;
       e.nextTryMs = nowMs + Math.max((r.retryAfterSec || 0) * 1000, Math.min(e.attempts, 5) * 30_000);
-      log(`telegram: ${e.kind} ${e.id} not delivered (attempt ${e.attempts}), retry ${fmtBkk(e.nextTryMs)}`);
+      if (e.nextTryMs >= e.expireMs && !cfg.sendExpired) settleUndelivered(state, e, `просрочен: не доставлено, следующая попытка позже срока (TTL ${ttlMin(e)} мин)`, nowMs, log, 'Telegram message expired');
+      else log(`telegram: ${e.kind} ${e.id} not delivered (attempt ${e.attempts}), retry ${fmtBkk(e.nextTryMs)}`);
     }
     await save();
   }
@@ -987,8 +1184,8 @@ export async function runTick({ cfg, state, fetchFn = fetch, nowMs = Date.now(),
     const text = formatAlert(side, ep, { priceNow, cfg, credits: { remaining: ifs.remaining, limit: ifs.limit }, nowMs, flow, exRows, unconfirmed: send ? state.unconfirmed : null });
     if (send) {
       const id = `alert:${side}:${ep.breachMs}`;
-      enqueue(state, { id, kind: 'alert', text, nowMs, ttlMin: cfg.alertRetryMin });
-      state.unconfirmed = []; // shown in this alert
+      // the "undelivered earlier" lines now travel inside this alert; if it is lost too they come back
+      if (enqueue(state, { id, kind: 'alert', text, nowMs, ttlMin: cfg.alertRetryMin, carried: state.unconfirmed, breachMs: ep.breachMs })) state.unconfirmed = [];
       const tg = (await flushOutbox({ cfg, state, fetchFn, nowMs, log, persist })).get(id) || { ok: false, sent: false, status: 'queued' };
       state.stats.alerts++;
       out.alerts.push({ side, fresh: fr.fresh, text, tg });
