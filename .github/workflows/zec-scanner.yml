@@ -108,11 +108,9 @@ jobs:
           # thresholds (defaults shown, edit here if needed)
           GATE_MOVE_PCT: "1.2"
           HEARTBEAT_IRONFLOW_MIN: "60"
-          IRONFLOW_MIN_GAP_SEC: "300"
-          IRONFLOW_ACTIVE_GAP_SEC: "120"
+          IRONFLOW_MIN_GAP_SEC: "120"
           IRONFLOW_DAILY_BUDGET: "90"
-          IRONFLOW_ACTIVE_RESERVE_PCT: "25"
-          IRONFLOW_ACTIVE_WINDOW_MIN: "30"
+          IRONFLOW_BURST: "20"
           MIN_LIQ_USD: "50000"
           MIN_LIQ_ADDRS: "5"
           MAX_AGE_MIN: "8"
