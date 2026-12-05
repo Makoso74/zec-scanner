@@ -3,8 +3,9 @@
 // Node 20+, ESM, zero dependencies. Run: node zec-scanner.mjs [--once]
 //
 // Each tick (default 60 s):
-//   1. Free gate: Hyperliquid 1m candles (last 15 min). Price move over 5 min
-//      (>= GATE_MOVE_PCT, default 1.2%) or a volume spike opens the gate;
+//   1. Free gate: Hyperliquid 1m candles. Price move over 5 min
+//      (>= GATE_MOVE_PCT, default 1.2%, still counted for GATE_HOLD_MIN after it ended)
+//      or a volume spike opens the gate;
 //      otherwise Ironflow is NOT called, except a heartbeat call every
 //      HEARTBEAT_IRONFLOW_MIN (quiet cascades). Liquidation calls use a token
 //      bucket (IRONFLOW_DAILY_BUDGET tokens/day, capacity IRONFLOW_BURST) and
@@ -59,6 +60,7 @@ export function loadConfig(env = process.env) {
     runDurationSec: num('RUN_DURATION_SEC', 19500),
     tickTimeoutSec: num('TICK_TIMEOUT_SEC', 45),
     gateMovePct: num('GATE_MOVE_PCT', 1.2), // 5-min move that opens the gate
+    gateHoldMin: num('GATE_HOLD_MIN', 10), // the gate stays open this long after a qualifying move: a fan that matured while the bucket was empty is still inside the Ironflow lookback
     gateVolRatio: num('GATE_VOL_RATIO', 0), // e.g. 3 = last-5m avg volume x3 vs previous 10 min; 0 = off (costs credits)
     heartbeatIronflowMin: num('HEARTBEAT_IRONFLOW_MIN', 60), // 0 = off
     ironflowMinGapSec: num('IRONFLOW_MIN_GAP_SEC', 120), // min pause between Ironflow liquidation calls
@@ -220,15 +222,21 @@ export function shouldTriggerGate(candles, nowMs, cfg, ironflowState) {
   const hbDue = cfg.heartbeatIronflowMin > 0 && sinceHb >= cfg.heartbeatIronflowMin * MIN;
 
   if (closed.length) {
-    const last5 = closed.slice(-cfg.windowMin);
+    // 5-candle move ending `ago` candles back (hi/lo of the window against its last close)
+    const moveEnding = (ago) => {
+      const w = closed.slice(Math.max(0, closed.length - ago - cfg.windowMin), closed.length - ago);
+      const close = w[w.length - 1].c;
+      const hi = Math.max(...w.map((c) => c.h));
+      const lo = Math.min(...w.map((c) => c.l));
+      return { close, dropPct: ((hi - close) / hi) * 100, risePct: ((close - lo) / lo) * 100 };
+    };
+    const now5 = moveEnding(0);
+    res.priceNow = now5.close;
+    res.dropPct = now5.dropPct;
+    res.risePct = now5.risePct;
+    res.movePct = Math.max(now5.dropPct, now5.risePct);
     const prev = closed.slice(0, -cfg.windowMin);
-    const close = closed[closed.length - 1].c;
-    const hi = Math.max(...last5.map((c) => c.h));
-    const lo = Math.min(...last5.map((c) => c.l));
-    res.priceNow = close;
-    res.dropPct = ((hi - close) / hi) * 100;
-    res.risePct = ((close - lo) / lo) * 100;
-    res.movePct = Math.max(res.dropPct, res.risePct);
+    const last5 = closed.slice(-cfg.windowMin);
     const avg = (a) => a.reduce((s, c) => s + c.v, 0) / a.length;
     if (prev.length >= 3) {
       const base = avg(prev);
@@ -236,6 +244,15 @@ export function shouldTriggerGate(candles, nowMs, cfg, ironflowState) {
     }
     if (res.movePct >= cfg.gateMovePct) { res.open = true; res.reason = `move ${res.movePct.toFixed(2)}%`; }
     else if (cfg.gateVolRatio > 0 && res.volRatio >= cfg.gateVolRatio) { res.open = true; res.reason = `volume x${res.volRatio.toFixed(1)}`; }
+    else {
+      // the move ended, but a poll that was denied (empty bucket, min gap) still finds its fan in the lookback
+      const maxAgo = Math.min(cfg.gateHoldMin, closed.length - cfg.windowMin);
+      for (let ago = 1; ago <= maxAgo; ago++) {
+        const m = moveEnding(ago);
+        const pct = Math.max(m.dropPct, m.risePct);
+        if (pct >= cfg.gateMovePct) { res.open = true; res.reason = `move ${pct.toFixed(2)}% ${ago} мин назад`; break; }
+      }
+    }
   } else {
     res.reason = 'no candles';
   }
@@ -874,7 +891,7 @@ async function postJson(fetchFn, url, body, timeoutMs, extraHeaders = {}) {
   return r.json();
 }
 
-export async function fetchCandles(fetchFn, cfg, nowMs, fromMs = nowMs - 15 * MIN) {
+export async function fetchCandles(fetchFn, cfg, nowMs, fromMs = nowMs - (cfg.windowMin + cfg.gateHoldMin + 1) * MIN) {
   return postJson(fetchFn, HL_URL, {
     type: 'candleSnapshot',
     req: { coin: cfg.coin, interval: '1m', startTime: fromMs, endTime: nowMs },
