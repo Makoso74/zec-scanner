@@ -107,6 +107,7 @@ jobs:
           STATE_PATH: state.json
           # thresholds (defaults shown, edit here if needed)
           GATE_MOVE_PCT: "1.2"
+          GATE_HOLD_MIN: "10"
           HEARTBEAT_IRONFLOW_MIN: "60"
           IRONFLOW_MIN_GAP_SEC: "120"
           IRONFLOW_DAILY_BUDGET: "90"
