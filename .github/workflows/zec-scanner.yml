@@ -121,6 +121,8 @@ jobs:
           MAX_AGE_MIN: "8"
           MAX_BOUNCE_PCT: "0.7"
           EPISODE_COOLDOWN_MIN: "20"
+          TAPE_SUB_TIMEOUT_SEC: "15"  # reconnect if the trade socket does not open or subscribe
+          TAPE_SILENCE_SEC: "120"     # reconnect if no WS message (incl. pong) arrives for this long
         run: node zec-scanner.mjs
 
       - name: Save state
