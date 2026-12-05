@@ -110,8 +110,12 @@ jobs:
           GATE_HOLD_MIN: "10"
           HEARTBEAT_IRONFLOW_MIN: "60"
           IRONFLOW_MIN_GAP_SEC: "120"
-          IRONFLOW_DAILY_BUDGET: "90"
-          IRONFLOW_BURST: "20"
+          NIGHT_START: "3"            # Asia/Bangkok hours: rarer polls, alerts may come up to ~10 min late
+          NIGHT_END: "6"
+          NIGHT_MIN_GAP_SEC: "600"
+          IRONFLOW_BURST: "120"       # credit bucket capacity
+          IRONFLOW_MONTH_RESERVE: "0.05"
+          IRONFLOW_DAILY_BUDGET: "90" # fallback refill a day while the monthly remainder is unknown
           MIN_LIQ_USD: "50000"
           MIN_LIQ_ADDRS: "5"
           MAX_AGE_MIN: "8"
