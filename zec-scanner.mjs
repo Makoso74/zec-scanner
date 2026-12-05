@@ -4,12 +4,16 @@
 //
 // Each tick (default 60 s):
 //   1. Free gate: Hyperliquid 1m candles. Price move over 5 min
-//      (>= GATE_MOVE_PCT, default 1.2%, still counted for GATE_HOLD_MIN after it ended)
+//      (>= GATE_MOVE_PCT, default 1.2%, still counted for GATE_HOLD_MIN after it ended
+//      until an Ironflow call covers it)
 //      or a volume spike opens the gate;
 //      otherwise Ironflow is NOT called, except a heartbeat call every
-//      HEARTBEAT_IRONFLOW_MIN (quiet cascades). Liquidation calls use a token
-//      bucket (IRONFLOW_DAILY_BUDGET tokens/day, capacity IRONFLOW_BURST) and
-//      a minimum pause of IRONFLOW_MIN_GAP_SEC.
+//      HEARTBEAT_IRONFLOW_MIN (quiet cascades). Every Ironflow call (liquidations 1 credit
+//      a page, SQL 10) spends from one credit bucket (capacity IRONFLOW_BURST): it refills
+//      at the free key's monthly remainder spread to the month reset (less
+//      IRONFLOW_MONTH_RESERVE), or at IRONFLOW_DAILY_BUDGET a day while that is unknown.
+//      Liquidation calls keep a minimum pause of IRONFLOW_MIN_GAP_SEC, NIGHT_MIN_GAP_SEC
+//      from NIGHT_START to NIGHT_END (hours, Asia/Bangkok).
 //   2. Ironflow REST: ZEC-PERP liquidations for the last LOOKBACK_MIN.
 //   3. Fan detection per side in a sliding 5-min window (USD volume + unique addresses).
 //   4. One Telegram alert per episode (HTML: human block + stats in <blockquote expandable>);
@@ -60,12 +64,16 @@ export function loadConfig(env = process.env) {
     runDurationSec: num('RUN_DURATION_SEC', 19500),
     tickTimeoutSec: num('TICK_TIMEOUT_SEC', 45),
     gateMovePct: num('GATE_MOVE_PCT', 1.2), // 5-min move that opens the gate
-    gateHoldMin: num('GATE_HOLD_MIN', 10), // the gate stays open this long after a qualifying move: a fan that matured while the bucket was empty is still inside the Ironflow lookback
+    gateHoldMin: num('GATE_HOLD_MIN', 10), // a qualifying move no Ironflow call has covered yet keeps the gate open this long: a fan that matured while the bucket was empty is still inside the Ironflow lookback
     gateVolRatio: num('GATE_VOL_RATIO', 0), // e.g. 3 = last-5m avg volume x3 vs previous 10 min; 0 = off (costs credits)
     heartbeatIronflowMin: num('HEARTBEAT_IRONFLOW_MIN', 60), // 0 = off
     ironflowMinGapSec: num('IRONFLOW_MIN_GAP_SEC', 120), // min pause between Ironflow liquidation calls
-    ironflowDailyBudget: num('IRONFLOW_DAILY_BUDGET', 90), // token-bucket refill per 24 h (free key: 1000 credits/day, 3000/month ≈ 100/day)
-    ironflowBurst: num('IRONFLOW_BURST', 20), // bucket capacity: a wave can spend this many calls back-to-back (still paced by the min gap)
+    nightStart: num('NIGHT_START', 3), // Asia/Bangkok hour: from here to NIGHT_END urgency does not matter
+    nightEnd: num('NIGHT_END', 6),
+    nightMinGapSec: num('NIGHT_MIN_GAP_SEC', 600), // min pause at night; keep <= GATE_HOLD_MIN × 60 so a held gate still gets its poll; 0 = no night mode
+    ironflowDailyBudget: num('IRONFLOW_DAILY_BUDGET', 90), // fallback refill, credits per 24 h, while the monthly remainder is unknown (no key, paid plan, no answer yet); 0 = no bucket
+    ironflowMonthReserve: num('IRONFLOW_MONTH_RESERVE', 0.05), // share of the monthly remainder kept back at every moment: the pace eases toward the reset instead of hitting zero
+    ironflowBurst: num('IRONFLOW_BURST', 120), // bucket capacity, credits: what quiet hours save for a wave (still paced by the min gap)
     lookbackMin: num('LOOKBACK_MIN', 25),
     windowMin: num('WINDOW_MIN', 5),
     minLiqUsd: num('MIN_LIQ_USD', 50_000),
@@ -121,7 +129,10 @@ export function emptyState() {
     // lastFetchMs: last stored snapshot (the 5-min step); lastAttemptMs: same-tick guard;
     // blockedUntil: after 429 (Retry-After)
     exchanges: { v: EX_SCHEMA, snaps: [], names: {}, src: null, lastFetchMs: 0, lastAttemptMs: 0, blockedUntil: 0 },
-    ironflow: { lastCallMs: 0, backoffUntilMs: 0, remaining: null, limit: null, lastError: '', tokens: null, ts: 0 },
+    // remaining/limit: daily credits; month: {remaining, limit, resetMs, atMs} from the last answer (free key);
+    // usageTryMs: last GET /v1/usage (free, at most hourly); okMs: last successful liquidation call (covers the
+    // moves before it in the gate); tokens: credit bucket, ts: its last refill
+    ironflow: { lastCallMs: 0, okMs: 0, backoffUntilMs: 0, remaining: null, limit: null, month: null, usageTryMs: 0, lastError: '', tokens: null, ts: 0 },
     // Telegram messages not yet confirmed: {id, kind, text, createdMs, expireMs, attempts, nextTryMs, status, runId, unknowns, dup, carried, breachMs, side}
     outbox: [],
     // messages whose delivery stayed unconfirmed even after the single marked resend (or were lost): shown once in the next alert
@@ -245,9 +256,11 @@ export function shouldTriggerGate(candles, nowMs, cfg, ironflowState) {
     if (res.movePct >= cfg.gateMovePct) { res.open = true; res.reason = `move ${res.movePct.toFixed(2)}%`; }
     else if (cfg.gateVolRatio > 0 && res.volRatio >= cfg.gateVolRatio) { res.open = true; res.reason = `volume x${res.volRatio.toFixed(1)}`; }
     else {
-      // the move ended, but a poll that was denied (empty bucket, min gap) still finds its fan in the lookback
+      // the move ended, but a poll that was denied (empty bucket, min gap, night) still finds its fan
+      // in the lookback; a move that ended before the last Ironflow call was already covered by it
       const maxAgo = Math.min(cfg.gateHoldMin, closed.length - cfg.windowMin);
       for (let ago = 1; ago <= maxAgo; ago++) {
+        if (closed[closed.length - 1 - ago].t + MIN <= (ironflowState?.okMs || 0)) break;
         const m = moveEnding(ago);
         const pct = Math.max(m.dropPct, m.risePct);
         if (pct >= cfg.gateMovePct) { res.open = true; res.reason = `move ${pct.toFixed(2)}% ${ago} мин назад`; break; }
@@ -267,12 +280,80 @@ const fmtWait = (ms) => {
   const sec = Math.max(0, Math.ceil(ms / 1000));
   return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
 };
+const IRONFLOW_USAGE_URL = 'https://api.ironflow.sh/v1/usage';
+const USAGE_REFRESH_MS = 60 * MIN;
+export const SQL_CREDITS = 10;
 const burstOf = (cfg) => Math.max(1, Number(cfg.ironflowBurst) || 0);
-const refillRate = (cfg) => (cfg.ironflowDailyBudget > 0 ? cfg.ironflowDailyBudget / IRONFLOW_DAY_MS : 0);
+const bucketOn = (cfg) => cfg.ironflowDailyBudget > 0;
 
-// Fill the bucket up to BURST by elapsed time. Missing tokens (migrated state) starts full.
+// The monthly quota of the last answer while it is current (null past its reset or when never seen).
+export const liveMonth = (ifs, nowMs) => (ifs.month && nowMs < ifs.month.resetMs ? ifs.month : null);
+
+// Credits per ms: the monthly remainder (less the reserve) spread evenly to the reset; the fixed
+// daily budget only while the remainder is unknown.
+export function refillRate(cfg, ifs, nowMs) {
+  if (!bucketOn(cfg)) return 0;
+  const m = liveMonth(ifs, nowMs);
+  if (!m) return cfg.ironflowDailyBudget / IRONFLOW_DAY_MS;
+  const keep = Math.min(Math.max(cfg.ironflowMonthReserve, 0), 1);
+  return (Math.max(0, m.remaining) * (1 - keep)) / Math.max(m.resetMs - nowMs, 60 * MIN);
+}
+
+// Daily and monthly credits from an Ironflow answer: the body's `credits` {daily, monthly}
+// (list answers, SQL, /v1/usage) or the X-Credits-* headers (every keyed answer).
+export function noteCredits(ifs, credits, headers, nowMs) {
+  const h = (k) => { const v = headers?.get?.(k); return v == null || v === '' ? null : Number(v); };
+  const d = credits?.daily, m = credits?.monthly;
+  const dRem = d?.remaining ?? h('x-credits-daily-remaining');
+  if (Number.isFinite(dRem)) {
+    ifs.remaining = dRem;
+    const lim = d?.limit ?? h('x-credits-daily-limit');
+    if (Number.isFinite(lim)) ifs.limit = lim;
+  }
+  const mRem = m?.remaining ?? h('x-credits-monthly-remaining');
+  const hReset = h('x-credits-monthly-reset');
+  const mReset = m?.resets_at ? Date.parse(m.resets_at) : hReset != null ? hReset * 1000 : NaN;
+  if (Number.isFinite(mRem) && Number.isFinite(mReset)) {
+    const lim = m?.limit ?? h('x-credits-monthly-limit');
+    ifs.month = { remaining: mRem, limit: Number.isFinite(lim) ? lim : null, resetMs: mReset, atMs: nowMs };
+  }
+}
+
+// What is left of the quota that runs out first (null = unknown).
+export function creditsLeft(ifs, nowMs) {
+  const m = liveMonth(ifs, nowMs);
+  const v = [ifs.remaining, m?.remaining].filter(Number.isFinite);
+  return v.length ? Math.min(...v) : null;
+}
+
+// Free GET /v1/usage when no answer told the monthly remainder for an hour (start, quiet hours,
+// month reset). At most one try an hour; any failure only leaves the fallback rate. Never throws.
+export async function refreshUsage(fetchFn, cfg, ifs, nowMs, log = console.log) {
+  if (!cfg.ironflowKey || !bucketOn(cfg)) return;
+  if (nowMs - Math.max(liveMonth(ifs, nowMs)?.atMs || 0, ifs.usageTryMs || 0) < USAGE_REFRESH_MS) return;
+  ifs.usageTryMs = nowMs;
+  try {
+    const r = await fetchFn(IRONFLOW_USAGE_URL, { headers: { accept: 'application/json', 'user-agent': USER_AGENT, ...ironflowAuth(cfg) }, signal: AbortSignal.timeout(10_000) });
+    if (!r.ok) { log(`Ironflow usage: HTTP ${r.status}`); return; }
+    noteCredits(ifs, (await r.json())?.credits, r.headers, nowMs);
+  } catch (e) {
+    log(`Ironflow usage failed: ${e?.message || e}`);
+  }
+}
+
+// Bangkok hour (UTC+7, no DST) whatever the runner's TZ.
+export function isNight(cfg, nowMs) {
+  if (!(cfg.nightMinGapSec > 0) || cfg.nightStart === cfg.nightEnd) return false;
+  const h = (nowMs / 3600_000 + 7) % 24;
+  return cfg.nightStart < cfg.nightEnd ? h >= cfg.nightStart && h < cfg.nightEnd : h >= cfg.nightStart || h < cfg.nightEnd;
+}
+const minGapSec = (cfg, nowMs) => (isNight(cfg, nowMs) ? Math.max(cfg.ironflowMinGapSec, cfg.nightMinGapSec) : cfg.ironflowMinGapSec);
+
+// Fill the bucket up to BURST (never above what the month has left) by elapsed time.
+// Missing tokens (migrated state) starts full.
 export function refillIronflow(ifs, cfg, nowMs) {
-  const burst = burstOf(cfg);
+  const m = liveMonth(ifs, nowMs);
+  const burst = m ? Math.min(burstOf(cfg), Math.max(0, m.remaining)) : burstOf(cfg);
   if (!Number.isFinite(ifs.tokens)) {
     ifs.tokens = burst;
     ifs.ts = nowMs;
@@ -281,7 +362,7 @@ export function refillIronflow(ifs, cfg, nowMs) {
   if (!Number.isFinite(ifs.ts) || ifs.ts <= 0 || nowMs < ifs.ts) {
     ifs.ts = nowMs;
   } else if (nowMs > ifs.ts) {
-    const rate = refillRate(cfg);
+    const rate = refillRate(cfg, ifs, nowMs);
     if (rate > 0) ifs.tokens = Math.min(burst, ifs.tokens + (nowMs - ifs.ts) * rate);
     ifs.ts = nowMs;
   }
@@ -290,10 +371,10 @@ export function refillIronflow(ifs, cfg, nowMs) {
   return ifs.tokens;
 }
 
-export function takeIronflowToken(ifs, cfg, nowMs) {
+// Spend `credits` from the bucket (a liquidation page 1, SQL 10).
+export function spendIronflow(ifs, cfg, nowMs, credits = 1) {
   refillIronflow(ifs, cfg, nowMs);
-  if (cfg.ironflowDailyBudget > 0) ifs.tokens = Math.max(0, ifs.tokens - 1);
-  ifs.lastCallMs = nowMs;
+  if (bucketOn(cfg)) ifs.tokens = Math.max(0, ifs.tokens - credits);
 }
 
 // Whether this tick may call Ironflow. reason is appended to the gate line when not ok.
@@ -303,15 +384,15 @@ export function ironflowAdmit(state, cfg, nowMs) {
   if (nowMs < (ifs.backoffUntilMs || 0)) {
     return { ok: false, reason: `Ironflow backoff до ${fmtBkk(ifs.backoffUntilMs)}` };
   }
-  const gapSec = cfg.ironflowMinGapSec;
+  const gapSec = minGapSec(cfg, nowMs);
   if (gapSec > 0 && nowMs - (ifs.lastCallMs || 0) < gapSec * 1000) {
     const wait = (ifs.lastCallMs || 0) + gapSec * 1000 - nowMs;
-    return { ok: false, reason: `Ironflow: пауза между запросами, следующий через ${fmtWait(wait)}` };
+    return { ok: false, reason: `Ironflow: пауза между запросами${isNight(cfg, nowMs) ? ' (ночь)' : ''}, следующий через ${fmtWait(wait)}` };
   }
-  if (cfg.ironflowDailyBudget > 0 && ifs.tokens < 1) {
-    const rate = refillRate(cfg);
-    const wait = rate > 0 ? (1 - ifs.tokens) / rate : 0;
-    return { ok: false, reason: `бюджет Ironflow: токенов ${fmtTokens(ifs.tokens)} из ${burstOf(cfg)}, следующий через ${fmtWait(wait)}` };
+  if (bucketOn(cfg) && ifs.tokens < 1) {
+    const rate = refillRate(cfg, ifs, nowMs);
+    const wait = rate > 0 ? (1 - ifs.tokens) / rate : Infinity;
+    return { ok: false, reason: `бюджет Ironflow: кредитов ${fmtTokens(ifs.tokens)} из ${burstOf(cfg)}, следующий ${Number.isFinite(wait) ? `через ${fmtWait(wait)}` : 'после сброса месяца'}` };
   }
   return { ok: true, reason: '' };
 }
@@ -319,11 +400,12 @@ export function ironflowAdmit(state, cfg, nowMs) {
 export function formatIronflowDiag(state, cfg, nowMs) {
   const ifs = state.ironflow;
   refillIronflow(ifs, cfg, nowMs);
-  const credits = ifs.remaining != null
-    ? ` credits=${ifs.remaining}${ifs.limit != null ? '/' + ifs.limit : ''}`
-    : '';
-  if (!(cfg.ironflowDailyBudget > 0)) return `Ironflow без лимита${credits}`;
-  return `Ironflow токены ${fmtTokens(ifs.tokens)}/${burstOf(cfg)}${credits}`;
+  const m = liveMonth(ifs, nowMs);
+  const credits = (ifs.remaining != null ? ` credits=${ifs.remaining}${ifs.limit != null ? '/' + ifs.limit : ''}` : '') +
+    (m ? ` month=${m.remaining}${m.limit != null ? '/' + m.limit : ''}` : '');
+  if (!bucketOn(cfg)) return `Ironflow без лимита${credits}`;
+  const perDay = refillRate(cfg, ifs, nowMs) * IRONFLOW_DAY_MS;
+  return `Ironflow bucket ${fmtTokens(ifs.tokens)}/${burstOf(cfg)} +${perDay.toFixed(0)}/d${m ? '' : ' (fallback)'}${isNight(cfg, nowMs) ? ' night' : ''}${credits}`;
 }
 
 // ---------- fan detection ----------
@@ -409,7 +491,9 @@ function walletWord(n) {
   if (d >= 2 && d <= 4) return 'кошелька';
   return 'кошельков';
 }
-const fmtCredits = (c) => (c?.remaining == null ? 'остаток неизвестен' : `${c.remaining}${c.limit ? `/${c.limit}` : ''}`);
+const fmtCredits = (c) => (c?.remaining == null ? 'остаток неизвестен' : `${c.remaining}${c.limit ? `/${c.limit}` : ''}`) +
+  (c?.month ? ` · месяц ${c.month.remaining}${c.month.limit ? `/${c.month.limit}` : ''}` : '');
+const creditsOf = (ifs, nowMs) => ({ remaining: ifs.remaining, limit: ifs.limit, month: liveMonth(ifs, nowMs) });
 const nowRow = (nowMs) => ['время', `${fmtBkk(nowMs, true)} (UTC+7)`];
 
 // One phrase for the top line of a fan alert, from the taker flow (thresholds as in the verdict).
@@ -524,14 +608,17 @@ export function formatTakerFlow(f, cfg, kind = f.kind) {
   return { human: `${cap(pos)} тейкеров: ${words} — ${markHuman}\n${net}`, stats };
 }
 
-// Never throws: any failure -> null, the alert goes out without these lines.
-// nowMs = end of the counted window (the watch end for the exit verdict).
-export async function fetchTakerFlow(fetchFn, cfg, ifs, kind, nowMs, log = console.log) {
+// Never throws: any failure -> null, the caller keeps the free aggressor delta.
+// toMs = end of the counted window (the watch end for the exit verdict); nowMs = the tick (bucket time).
+export async function fetchTakerFlow(fetchFn, cfg, ifs, kind, toMs, log = console.log, nowMs = toMs) {
   if (!/^[A-Za-z0-9:_\-\/]+$/.test(cfg.market)) return null;
-  if (ifs.remaining != null && ifs.remaining <= cfg.lowCredits + 10) { log(`taker flow skipped: credits ${ifs.remaining}`); return null; }
+  const left = creditsLeft(ifs, nowMs);
+  if (left != null && left <= cfg.lowCredits + SQL_CREDITS) { log(`taker flow skipped: credits ${left}`); return null; }
+  if (bucketOn(cfg) && refillIronflow(ifs, cfg, nowMs) < SQL_CREDITS) { log(`taker flow skipped: bucket ${fmtTokens(ifs.tokens)} < ${SQL_CREDITS}`); return null; }
+  spendIronflow(ifs, cfg, nowMs, SQL_CREDITS);
   try {
-    const j = await postJson(fetchFn, IRONFLOW_SQL_URL, { sql: takerFlowSql(cfg, kind, nowMs - cfg.windowMin * MIN, nowMs) }, 10_000, ironflowAuth(cfg));
-    if (j.credits?.daily) { ifs.remaining = j.credits.daily.remaining; ifs.limit = j.credits.daily.limit; }
+    const j = await postJson(fetchFn, IRONFLOW_SQL_URL, { sql: takerFlowSql(cfg, kind, toMs - cfg.windowMin * MIN, toMs) }, 10_000, ironflowAuth(cfg));
+    noteCredits(ifs, j.credits, null, nowMs);
     const f = parseTakerFlow(j);
     if (!f) { log('taker flow: unexpected answer'); return null; }
     return { ...f, kind, mode: 'exact' };
@@ -588,7 +675,7 @@ export async function takerFlow({ fetchFn, cfg, ifs, tape, kind, nowMs, toMs = n
     if (!agg) { log('taker flow: trade stream down'); return null; }
     log(`taker flow ${kind}: aggressor delta ${agg.delta.toFixed(2)} ZEC, ${agg.takers} takers, covered ${agg.coveredMin.toFixed(1)} min`);
     const dirDelta = kind === 'short' ? agg.delta : -agg.delta;
-    if ((anySign ? Math.abs(dirDelta) : dirDelta) >= cfg.takerIronflowMinZec) return (await fetchTakerFlow(fetchFn, cfg, ifs, kind, toMs, log)) || agg;
+    if ((anySign ? Math.abs(dirDelta) : dirDelta) >= cfg.takerIronflowMinZec) return (await fetchTakerFlow(fetchFn, cfg, ifs, kind, toMs, log, nowMs)) || agg;
     return agg;
   } catch (e) {
     log(`taker flow failed: ${e?.message || e}`);
@@ -701,7 +788,7 @@ export async function checkExitWatch({ cfg, state, fetchFn, nowMs, tape, log, pe
     const flow = await takerFlow({ fetchFn, cfg, ifs: state.ironflow, tape, kind: 'short', nowMs, toMs: w.untilMs, fills: state.fills, log, anySign: true });
     const ifs = state.ironflow;
     const exRows = await exchangeRows({ fetchFn, cfg, state, nowMs, fromMs: w.breachMs, toMs: w.untilMs, label: 'watch', log });
-    v = formatExitVerdict(w, { cfg, flow, hi, priceNow: hi?.close ?? null, nowMs, credits: { remaining: ifs.remaining, limit: ifs.limit }, exRows, lateMin });
+    v = formatExitVerdict(w, { cfg, flow, hi, priceNow: hi?.close ?? null, nowMs, credits: creditsOf(ifs, nowMs), exRows, lateMin });
   } catch (e) {
     w.errors = (w.errors || 0) + 1;
     log(`exit watch failed (${w.errors}/3): ${e?.message || e}`);
@@ -898,32 +985,36 @@ export async function fetchCandles(fetchFn, cfg, nowMs, fromMs = nowMs - (cfg.wi
   }, 10_000);
 }
 
-// Returns {ok, rows, credits, status}. Never throws.
+// Returns {ok, rows, credits, headers (of the last answer), pages (served, 1 credit each), status}. Never throws.
 export async function fetchIronflow(fetchFn, cfg, nowMs) {
   const from = nowMs - cfg.lookbackMin * MIN;
   const headers = { accept: 'application/json', 'user-agent': USER_AGENT, ...ironflowAuth(cfg) };
   const rows = [];
   let cursor = null;
   let credits = null;
+  let last = null;
+  let pages = 0;
   try {
     for (let page = 0; page < cfg.maxPages; page++) {
       const q = new URLSearchParams({ market: cfg.market, from: String(from), to: String(nowMs), limit: '1000' });
       if (cursor) q.set('cursor', cursor);
       const r = await fetchFn(`${IRONFLOW_URL}?${q}`, { headers, signal: AbortSignal.timeout(15_000) });
+      last = r.headers;
       if (r.status === 429) {
         const ra = Number(r.headers?.get?.('retry-after'));
-        return { ok: false, status: 429, rows, credits, retryAfterSec: Number.isFinite(ra) && ra > 0 ? ra : null };
+        return { ok: false, status: 429, rows, credits, headers: last, pages, retryAfterSec: Number.isFinite(ra) && ra > 0 ? ra : null };
       }
-      if (!r.ok) return { ok: false, status: r.status, rows, credits };
+      if (!r.ok) return { ok: false, status: r.status, rows, credits, headers: last, pages };
       const j = await r.json();
+      pages++;
       if (Array.isArray(j.data)) rows.push(...j.data);
       if (j.credits) credits = j.credits;
       cursor = j.pagination?.has_more ? j.pagination.next_cursor : null;
       if (!cursor) break;
     }
-    return { ok: true, status: 200, rows, credits };
+    return { ok: true, status: 200, rows, credits, headers: last, pages };
   } catch (e) {
-    return { ok: false, status: 0, rows, credits, error: String(e?.message || e) };
+    return { ok: false, status: 0, rows, credits, headers: last, pages, error: String(e?.message || e) };
   }
 }
 
@@ -1255,6 +1346,7 @@ export async function runTick({ cfg, state, fetchFn = fetch, nowMs, log = consol
   await flushOutbox({ cfg, state, fetchFn, nowMs, log, persist, clock: tickClock }); // retry what Telegram has not confirmed yet
   if (cfg.exchangeFlows) await exchangeSnapshot({ fetchFn, cfg, state, nowMs, log });
   if (cfg.exitVerdict) out.verdict = await checkExitWatch({ cfg, state, fetchFn, nowMs, tape, log, persist, clock: tickClock });
+  await refreshUsage(fetchFn, cfg, state.ironflow, nowMs, log);
 
   let candles = [];
   try { candles = await fetchCandles(fetchFn, cfg, nowMs); }
@@ -1276,13 +1368,12 @@ export async function runTick({ cfg, state, fetchFn = fetch, nowMs, log = consol
 
   out.ironflowCalled = true;
   state.stats.ironflowCalls++;
-  takeIronflowToken(ifs, cfg, nowMs);
+  spendIronflow(ifs, cfg, nowMs, 1); // the first page, before the call: a timed-out tick cannot reuse it
+  ifs.lastCallMs = nowMs;
   const res = await fetchIronflow(fetchFn, cfg, nowMs);
   out.ironflow = res;
-  if (res.credits?.daily) {
-    ifs.remaining = res.credits.daily.remaining;
-    ifs.limit = res.credits.daily.limit;
-  }
+  if (res.pages > 1) spendIronflow(ifs, cfg, nowMs, res.pages - 1);
+  noteCredits(ifs, res.credits, res.headers, nowMs);
   if (!res.ok) {
     const mins = res.status === 429
       ? Math.max(cfg.rateLimitBackoffMin, (res.retryAfterSec || 0) / 60)
@@ -1293,10 +1384,12 @@ export async function runTick({ cfg, state, fetchFn = fetch, nowMs, log = consol
     if (!res.rows.length) { refreshDiag(); return out; }
   } else {
     ifs.lastError = '';
+    ifs.okMs = nowMs;
   }
-  if (ifs.remaining != null && ifs.remaining <= cfg.lowCredits) {
+  const left = creditsLeft(ifs, nowMs);
+  if (left != null && left <= cfg.lowCredits) {
     ifs.backoffUntilMs = Math.max(ifs.backoffUntilMs, nowMs + cfg.lowCreditsBackoffMin * MIN);
-    log(`Ironflow credits low (${ifs.remaining}), backoff ${cfg.lowCreditsBackoffMin} min`);
+    log(`Ironflow credits low (${left}), backoff ${cfg.lowCreditsBackoffMin} min`);
   }
 
   out.added = mergeFills(state, res.rows, nowMs, cfg.lookbackMin + cfg.episodeCooldownMin + 15);
@@ -1330,7 +1423,7 @@ export async function runTick({ cfg, state, fetchFn = fetch, nowMs, log = consol
     if (side === 'long' && !fr.fresh && !cfg.sendStale) send = false;
     const flow = send ? await takerFlow({ fetchFn, cfg, ifs, tape, kind: side, nowMs, fills: state.fills, log }) : null;
     const exRows = send ? await exchangeRows({ fetchFn, cfg, state, nowMs, fromMs: fanBefore, toMs: nowMs, label: 'fan', log }) : null;
-    const text = formatAlert(side, ep, { priceNow, cfg, credits: { remaining: ifs.remaining, limit: ifs.limit }, nowMs, flow, exRows, unconfirmed: send ? state.unconfirmed : null });
+    const text = formatAlert(side, ep, { priceNow, cfg, credits: creditsOf(ifs, nowMs), nowMs, flow, exRows, unconfirmed: send ? state.unconfirmed : null });
     if (send) {
       const id = `alert:${side}:${ep.breachMs}`;
       // the "undelivered earlier" lines now travel inside this alert; if it is lost too they come back
@@ -1362,7 +1455,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   const feed = cfg.takerFlow && !once ? startTape(cfg) : null; // --once has no 5-min history
   const state = await loadState(cfg.statePath);
   const start = Date.now();
-  console.log(`zec-scanner start ${fmtBkk(start, true)} (UTC+7) once=${once} dry=${cfg.dryRun} key=${cfg.ironflowKey ? 'yes' : 'no'} tg=${cfg.tgToken && cfg.tgChatId ? 'yes' : 'no'} gate=${cfg.gateMovePct}% gap=${cfg.ironflowMinGapSec}s budget=${cfg.ironflowDailyBudget}/day burst=${cfg.ironflowBurst}`);
+  console.log(`zec-scanner start ${fmtBkk(start, true)} (UTC+7) once=${once} dry=${cfg.dryRun} key=${cfg.ironflowKey ? 'yes' : 'no'} tg=${cfg.tgToken && cfg.tgChatId ? 'yes' : 'no'} gate=${cfg.gateMovePct}% gap=${cfg.ironflowMinGapSec}s night=${cfg.nightStart}-${cfg.nightEnd}h/${cfg.nightMinGapSec}s bucket=${cfg.ironflowBurst} reserve=${cfg.ironflowMonthReserve} fallback=${cfg.ironflowDailyBudget}/day`);
   for (let round = 1; ; round++) {
     const now = Date.now();
     try {
