@@ -100,6 +100,9 @@ export function loadConfig(env = process.env) {
     takerStrongRatio: num('TAKER_STRONG_RATIO', 0.5), // total net >= ratio x top-group net -> "сильно"
     takerWhaleShare: num('TAKER_WHALE_SHARE', 0.35), // largest wallet > share of top-group net -> one whale
     takerIronflowMinZec: num('TAKER_IRONFLOW_MIN_ZEC', 300), // free aggressor delta >= this in the alert's direction -> Ironflow SQL
+    tapeSubTimeoutSec: num('TAPE_SUB_TIMEOUT_SEC', 15), // close and reconnect if the socket does not open or subscribe in this time
+    tapeSilenceSec: num('TAPE_SILENCE_SEC', 120), // close and reconnect if no WS message (incl. pong) arrives for this long
+    tapeRetrySec: num('TAPE_RETRY_SEC', 5), // pause before a tape reconnect
     sendExpired: flag('SEND_EXPIRED', false), // true = a queued message past its ttl is still sent, marked "протух" (default: dropped, reported in the next alert)
     sendStale: flag('SEND_STALE', true), // false = stale/bounced long fans are only logged
     dryRun: flag('DRY_RUN', false),
@@ -683,32 +686,105 @@ export async function takerFlow({ fetchFn, cfg, ifs, tape, kind, nowMs, toMs = n
   }
 }
 
-// Keeps a live WebSocket subscription; reconnects after 5 s. Window counts only from the last connect.
+// Keeps a live WebSocket subscription. Reconnects after TAPE_RETRY_SEC on close,
+// if open/subscribe does not finish in TAPE_SUB_TIMEOUT_SEC, or if the socket
+// goes silent (no message, including pong to the 30 s ping) for TAPE_SILENCE_SEC.
+// Window counts only from the last confirmed subscribe. One pending reconnect
+// at a time; teardown detaches the old socket so a late event cannot touch state.
 export function startTape(cfg, log = console.log, WS = globalThis.WebSocket) {
   const tape = createTape();
   if (typeof WS !== 'function') { log('trade tape: no WebSocket in this Node'); return { tape, close() {} }; }
   const keepMs = (2 * cfg.windowMin + 1) * MIN; // window + up to WINDOW_MIN late exit check + 1 min
-  let ws = null, ping = null, retry = null, closed = false;
+  const subTimeoutMs = Math.max(1, (cfg.tapeSubTimeoutSec ?? 15) * 1000);
+  const silenceMs = Math.max(1, (cfg.tapeSilenceSec ?? 120) * 1000);
+  const retryMs = Math.max(1, (cfg.tapeRetrySec ?? 5) * 1000);
+  let ws = null, ping = null, retry = null, openTimer = null, subTimer = null, silenceTimer = null, closed = false;
+
+  const clearWatch = () => {
+    clearTimeout(openTimer); openTimer = null;
+    clearTimeout(subTimer); subTimer = null;
+    clearTimeout(silenceTimer); silenceTimer = null;
+    clearInterval(ping); ping = null;
+  };
+  const teardown = () => {
+    tape.connectedMs = null;
+    clearWatch();
+    const socket = ws;
+    ws = null;
+    if (!socket) return;
+    socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
+    try { socket.close(); } catch {}
+  };
+  const scheduleReconnect = (reason) => {
+    if (closed || retry) return;
+    log(`trade tape: ${reason}, retry in ${retryMs / 1000} s`);
+    retry = setTimeout(() => { retry = null; if (!closed) connect(); }, retryMs);
+  };
+  const drop = (reason) => { teardown(); scheduleReconnect(reason); };
+  const armSilence = () => {
+    clearTimeout(silenceTimer);
+    silenceTimer = setTimeout(() => drop('silence'), silenceMs);
+  };
+
   const connect = () => {
-    ws = new WS(HL_WS_URL);
-    ws.onopen = () => {
-      ws.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'trades', coin: cfg.coin } }));
-      ping = setInterval(() => { try { ws.send(JSON.stringify({ method: 'ping' })); } catch {} }, 30_000);
+    if (closed) return;
+    if (ws) teardown();
+    log('trade tape: connecting');
+    let socket;
+    try { socket = new WS(HL_WS_URL); } catch (e) {
+      log(`trade tape: error ${e?.message || e}`);
+      scheduleReconnect('connect failed');
+      return;
+    }
+    ws = socket;
+    openTimer = setTimeout(() => drop('open timeout'), subTimeoutMs);
+    socket.onopen = () => {
+      if (ws !== socket) return;
+      clearTimeout(openTimer); openTimer = null;
+      log('trade tape: open');
+      try { socket.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'trades', coin: cfg.coin } })); }
+      catch { drop('send failed'); return; }
+      subTimer = setTimeout(() => drop('subscribe timeout'), subTimeoutMs);
+      ping = setInterval(() => { try { socket.send(JSON.stringify({ method: 'ping' })); } catch {} }, 30_000);
+      armSilence();
     };
-    ws.onmessage = (e) => {
+    socket.onmessage = (e) => {
+      if (ws !== socket) return;
+      armSilence();
       let m; try { m = JSON.parse(e.data); } catch { return; }
-      if (m.channel === 'subscriptionResponse') tape.connectedMs = Date.now();
-      else if (m.channel === 'trades' && tape.connectedMs != null) tapeAdd(tape, m.data, Date.now(), keepMs);
+      if (m.channel === 'subscriptionResponse') {
+        if (tape.connectedMs == null) {
+          log('trade tape: subscribed');
+          tape.connectedMs = Date.now();
+        }
+        clearTimeout(subTimer); subTimer = null;
+      } else if (m.channel === 'trades' && tape.connectedMs != null) {
+        tapeAdd(tape, m.data, Date.now(), keepMs);
+      }
     };
-    ws.onerror = () => {};
-    ws.onclose = () => {
-      tape.connectedMs = null;
-      clearInterval(ping);
-      if (!closed) { log('trade tape: disconnected, retry in 5 s'); retry = setTimeout(connect, 5_000); }
+    socket.onerror = (e) => {
+      if (ws !== socket) return;
+      const msg = e?.message || e?.error?.message || '';
+      log(msg ? `trade tape: error ${msg}` : 'trade tape: error');
+    };
+    socket.onclose = (e) => {
+      if (ws !== socket) return;
+      const code = e?.code, reason = e?.reason ? String(e.reason) : '';
+      log(`trade tape: close${code != null ? ' ' + code : ''}${reason ? ' ' + reason : ''}`);
+      teardown();
+      scheduleReconnect('disconnected');
     };
   };
+
   connect();
-  return { tape, close() { closed = true; clearTimeout(retry); clearInterval(ping); try { ws?.close(); } catch {} } };
+  return {
+    tape,
+    close() {
+      closed = true;
+      clearTimeout(retry); retry = null;
+      teardown();
+    },
+  };
 }
 
 // ---------- exit watch verdict ----------
