@@ -13,7 +13,10 @@
 //      at the free key's monthly remainder spread to the month reset (less
 //      IRONFLOW_MONTH_RESERVE), or at IRONFLOW_DAILY_BUDGET a day while that is unknown.
 //      Liquidation calls keep a minimum pause of IRONFLOW_MIN_GAP_SEC, NIGHT_MIN_GAP_SEC
-//      from NIGHT_START to NIGHT_END (hours, Asia/Bangkok).
+//      from NIGHT_START to NIGHT_END (hours, Asia/Bangkok). A poll fetches at most
+//      min(IRONFLOW_MAX_PAGES, floor(tokens)) pages (1 credit a page). A truncated list
+//      does not mark the move covered (okMs); the next admitted tick continues from the
+//      saved cursor until the list is complete or the window leaves LOOKBACK_MIN.
 //   2. Ironflow REST: ZEC-PERP liquidations for the last LOOKBACK_MIN.
 //   3. Fan detection per side in a sliding 5-min window (USD volume + unique addresses).
 //   4. One Telegram alert per episode (HTML: human block + stats in <blockquote expandable>);
@@ -134,9 +137,10 @@ export function emptyState() {
     // blockedUntil: after 429 (Retry-After)
     exchanges: { v: EX_SCHEMA, snaps: [], names: {}, src: null, lastFetchMs: 0, lastAttemptMs: 0, blockedUntil: 0 },
     // remaining/limit: daily credits; month: {remaining, limit, resetMs, atMs} from the last answer (free key);
-    // usageTryMs: last GET /v1/usage (free, at most hourly); okMs: last successful liquidation call (covers the
-    // moves before it in the gate); tokens: credit bucket, ts: its last refill
-    ironflow: { lastCallMs: 0, okMs: 0, backoffUntilMs: 0, remaining: null, limit: null, month: null, usageTryMs: 0, lastError: '', tokens: null, ts: 0, surplus: 0 },
+    // usageTryMs: last GET /v1/usage (free, at most hourly); okMs: last *complete* liquidation list
+    // (covers the moves before that window's end); more: {cursor, fromMs, toMs} while a truncated
+    // list is still inside lookback; tokens: credit bucket, ts: its last refill
+    ironflow: { lastCallMs: 0, okMs: 0, backoffUntilMs: 0, remaining: null, limit: null, month: null, usageTryMs: 0, lastError: '', tokens: null, ts: 0, surplus: 0, more: null },
     // Telegram messages not yet confirmed: {id, kind, text, createdMs, expireMs, attempts, nextTryMs, status, runId, unknowns, dup, carried, breachMs, side}
     outbox: [],
     // messages whose delivery stayed unconfirmed even after the single marked resend (or were lost): shown once in the next alert
@@ -386,6 +390,22 @@ export function refillIronflow(ifs, cfg, nowMs) {
   if (ifs.tokens > burst) ifs.tokens = burst;
   if (ifs.tokens < 0) ifs.tokens = 0;
   return ifs.tokens;
+}
+
+// Pages this poll may fetch: 1 credit each, never more than MAX_PAGES or floor(tokens).
+export function ironflowPageBudget(cfg, ifs, nowMs) {
+  const cap = Math.max(1, cfg.maxPages);
+  if (!bucketOn(cfg)) return cap;
+  refillIronflow(ifs, cfg, nowMs);
+  return Math.min(cap, Math.max(POLL_CREDITS, Math.floor(ifs.tokens)));
+}
+
+// Unfinished liquidation list still inside lookback, or null (and then the caller clears ifs.more).
+export function ironflowMore(ifs, nowMs, cfg) {
+  const m = ifs?.more;
+  if (!m || !m.cursor || !Number.isFinite(m.fromMs) || !Number.isFinite(m.toMs)) return null;
+  if (nowMs - m.toMs > cfg.lookbackMin * MIN) return null;
+  return m;
 }
 
 // Spend `credits` from the bucket (a liquidation page 1, SQL 10).
@@ -1086,27 +1106,30 @@ export async function fetchCandles(fetchFn, cfg, nowMs, fromMs = nowMs - (cfg.wi
   }, 10_000);
 }
 
-// Returns {ok, rows, credits, headers (of the last answer), pages (served, 1 credit each),
-// truncated (true when pagination.has_more remained after the last page we took), status}. Never throws.
-export async function fetchIronflow(fetchFn, cfg, nowMs) {
-  const from = nowMs - cfg.lookbackMin * MIN;
+// Returns {ok, rows, credits, headers, pages (served, 1 credit each), truncated, cursor,
+// fromMs, toMs, status}. opts: {fromMs, toMs, cursor, maxPages}. Never throws.
+export async function fetchIronflow(fetchFn, cfg, nowMs, opts = {}) {
+  const toMs = Number.isFinite(opts.toMs) ? opts.toMs : nowMs;
+  const fromMs = Number.isFinite(opts.fromMs) ? opts.fromMs : toMs - cfg.lookbackMin * MIN;
+  const maxPages = Math.max(1, Number.isFinite(opts.maxPages) ? opts.maxPages : cfg.maxPages);
   const headers = { accept: 'application/json', 'user-agent': USER_AGENT, ...ironflowAuth(cfg) };
   const rows = [];
-  let cursor = null;
+  let cursor = opts.cursor || null;
   let credits = null;
   let last = null;
   let pages = 0;
+  const done = (extra) => ({ rows, credits, headers: last, pages, truncated: !!cursor, cursor: cursor || null, fromMs, toMs, ...extra });
   try {
-    for (let page = 0; page < cfg.maxPages; page++) {
-      const q = new URLSearchParams({ market: cfg.market, from: String(from), to: String(nowMs), limit: '1000' });
+    for (let page = 0; page < maxPages; page++) {
+      const q = new URLSearchParams({ market: cfg.market, from: String(fromMs), to: String(toMs), limit: '1000' });
       if (cursor) q.set('cursor', cursor);
       const r = await fetchFn(`${IRONFLOW_URL}?${q}`, { headers, signal: AbortSignal.timeout(15_000) });
       last = r.headers;
       if (r.status === 429) {
         const ra = Number(r.headers?.get?.('retry-after'));
-        return { ok: false, status: 429, rows, credits, headers: last, pages, truncated: !!cursor, retryAfterSec: Number.isFinite(ra) && ra > 0 ? ra : null };
+        return done({ ok: false, status: 429, retryAfterSec: Number.isFinite(ra) && ra > 0 ? ra : null });
       }
-      if (!r.ok) return { ok: false, status: r.status, rows, credits, headers: last, pages, truncated: !!cursor };
+      if (!r.ok) return done({ ok: false, status: r.status });
       const j = await r.json();
       pages++;
       if (Array.isArray(j.data)) rows.push(...j.data);
@@ -1114,9 +1137,9 @@ export async function fetchIronflow(fetchFn, cfg, nowMs) {
       cursor = j.pagination?.has_more ? j.pagination.next_cursor : null;
       if (!cursor) break;
     }
-    return { ok: true, status: 200, rows, credits, headers: last, pages, truncated: !!cursor };
+    return done({ ok: true, status: 200 });
   } catch (e) {
-    return { ok: false, status: 0, rows, credits, headers: last, pages, truncated: !!cursor, error: String(e?.message || e) };
+    return done({ ok: false, status: 0, error: String(e?.message || e) });
   }
 }
 
@@ -1459,6 +1482,14 @@ export async function runTick({ cfg, state, fetchFn = fetch, nowMs, log = consol
 
   const ifs = state.ironflow;
   refillIronflow(ifs, cfg, nowMs);
+  if (ifs.more && !ironflowMore(ifs, nowMs, cfg)) {
+    log('Ironflow: unfinished sample expired (lookback)');
+    ifs.more = null;
+  }
+  if (!gate.open && ironflowMore(ifs, nowMs, cfg)) {
+    gate.open = true;
+    gate.reason = 'догрузка выборки';
+  }
   out.ironflowDiag = formatIronflowDiag(state, cfg, nowMs);
   if (!gate.open) return out;
   const admit = ironflowAdmit(state, cfg, nowMs);
@@ -1470,12 +1501,21 @@ export async function runTick({ cfg, state, fetchFn = fetch, nowMs, log = consol
 
   out.ironflowCalled = true;
   state.stats.ironflowCalls++;
+  const budget = ironflowPageBudget(cfg, ifs, nowMs);
   spendIronflow(ifs, cfg, nowMs, 1); // the first page, before the call: a timed-out tick cannot reuse it
   ifs.lastCallMs = nowMs;
-  const res = await fetchIronflow(fetchFn, cfg, nowMs);
+  const more = ironflowMore(ifs, nowMs, cfg);
+  if (more) log('Ironflow: continuing truncated sample');
+  const res = await fetchIronflow(fetchFn, cfg, nowMs, more
+    ? { fromMs: more.fromMs, toMs: more.toMs, cursor: more.cursor, maxPages: budget }
+    : { maxPages: budget });
   out.ironflow = res;
   if (res.pages > 1) spendIronflow(ifs, cfg, nowMs, res.pages - 1);
   noteCredits(ifs, res.credits, res.headers, nowMs);
+  // A complete window covers moves up to its end (toMs). A truncated one must not:
+  // the next admitted tick continues from the saved cursor.
+  if (res.truncated && res.cursor) ifs.more = { cursor: res.cursor, fromMs: res.fromMs, toMs: res.toMs };
+  else if (res.ok) { ifs.more = null; ifs.okMs = res.toMs; }
   if (!res.ok) {
     const mins = res.status === 429
       ? Math.max(cfg.rateLimitBackoffMin, (res.retryAfterSec || 0) / 60)
@@ -1486,7 +1526,6 @@ export async function runTick({ cfg, state, fetchFn = fetch, nowMs, log = consol
     if (!res.rows.length) { refreshDiag(); return out; }
   } else {
     ifs.lastError = '';
-    ifs.okMs = nowMs;
   }
   const left = creditsLeft(ifs, nowMs);
   if (left != null && left <= cfg.lowCredits) {
