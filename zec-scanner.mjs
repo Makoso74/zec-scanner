@@ -17,9 +17,11 @@
 //      min(IRONFLOW_MAX_PAGES, floor(tokens)) pages (1 credit a page). A cut list is
 //      never marked covered (okMs) and keeps ONE unfinished tail (state.ironflow.more).
 //      A poll reads the fresh interval since the tail first only for movement newer than
-//      the last full fresh read (new movement before old leftovers); otherwise all pages
-//      go to the tail. The tail is dropped when complete or past LOOKBACK_MIN. okMs never
-//      passes a window given up unread: it drops to that window's start.
+//      the last full fresh read (a new gate extreme, or a >= GATE_MOVE_PCT move in the
+//      closed candles that opened at or after that read, so an older extreme cannot mask
+//      a new move); otherwise all pages go to the tail. The tail is dropped when complete
+//      or past LOOKBACK_MIN. okMs never passes a window given up unread: it drops to that
+//      window's start.
 //   2. Ironflow REST: ZEC-PERP liquidations for the last LOOKBACK_MIN.
 //   3. Fan detection per side in a sliding 5-min window (USD volume + unique addresses).
 //   4. One Telegram alert per episode (HTML: human block + stats in <blockquote expandable>);
@@ -234,12 +236,36 @@ export function mergeFills(state, rows, nowMs, keepMin) {
 }
 
 // ---------- gate ----------
-// candles: Hyperliquid candleSnapshot rows. Only closed candles are used.
-export function shouldTriggerGate(candles, nowMs, cfg, ironflowState) {
-  const closed = (candles || [])
+// candles: Hyperliquid candleSnapshot rows. Only fully closed candles are used.
+export function closedCandles(candles, nowMs) {
+  return (candles || [])
     .map((c) => ({ t: +c.t, o: +c.o, h: +c.h, l: +c.l, c: +c.c, v: +c.v }))
     .filter((c) => Number.isFinite(c.c) && c.t + MIN <= nowMs)
     .sort((a, b) => a.t - b.t);
+}
+
+// hi/lo of the window against its last close; the same measure the gate uses
+export function windowMove(w) {
+  if (!w?.length) return { close: null, dropPct: 0, risePct: 0, movePct: 0, atMs: null };
+  const close = w[w.length - 1].c;
+  const hi = Math.max(...w.map((c) => c.h));
+  const lo = Math.min(...w.map((c) => c.l));
+  const dropPct = ((hi - close) / hi) * 100;
+  const risePct = ((close - lo) / lo) * 100;
+  const after = (price, key) => w.slice(w.findIndex((c) => c[key] === price));
+  const ext = dropPct >= risePct
+    ? after(hi, 'h').reduce((m, c) => (c.l < m.l ? c : m))
+    : after(lo, 'l').reduce((m, c) => (c.h > m.h ? c : m));
+  return { close, dropPct, risePct, movePct: Math.max(dropPct, risePct), atMs: ext.t + MIN };
+}
+
+// move of fully closed candles that opened at or after fromMs; a candle that started earlier is excluded
+export function moveSince(candles, nowMs, fromMs) {
+  return windowMove(closedCandles(candles, nowMs).filter((c) => c.t >= fromMs)).movePct;
+}
+
+export function shouldTriggerGate(candles, nowMs, cfg, ironflowState) {
+  const closed = closedCandles(candles, nowMs);
   // moveMs: when the move that opened the gate happened (its extreme reached); null for a heartbeat
   const res = { open: false, reason: 'quiet', movePct: 0, dropPct: 0, risePct: 0, volRatio: 0, priceNow: null, moveMs: null, candles: closed.length };
   const sinceHb = nowMs - (ironflowState?.lastCallMs || 0);
@@ -248,19 +274,7 @@ export function shouldTriggerGate(candles, nowMs, cfg, ironflowState) {
   if (closed.length) {
     // 5-candle move ending `ago` candles back (hi/lo of the window against its last close);
     // atMs: end of the first candle that reached the move's extreme (lowest low after the high, or highest high after the low)
-    const moveEnding = (ago) => {
-      const w = closed.slice(Math.max(0, closed.length - ago - cfg.windowMin), closed.length - ago);
-      const close = w[w.length - 1].c;
-      const hi = Math.max(...w.map((c) => c.h));
-      const lo = Math.min(...w.map((c) => c.l));
-      const dropPct = ((hi - close) / hi) * 100;
-      const risePct = ((close - lo) / lo) * 100;
-      const after = (price, key) => w.slice(w.findIndex((c) => c[key] === price));
-      const ext = dropPct >= risePct
-        ? after(hi, 'h').reduce((m, c) => (c.l < m.l ? c : m))
-        : after(lo, 'l').reduce((m, c) => (c.h > m.h ? c : m));
-      return { close, dropPct, risePct, atMs: ext.t + MIN };
-    };
+    const moveEnding = (ago) => windowMove(closed.slice(Math.max(0, closed.length - ago - cfg.windowMin), closed.length - ago));
     const now5 = moveEnding(0);
     res.priceNow = now5.close;
     res.dropPct = now5.dropPct;
@@ -1561,9 +1575,11 @@ export async function runTick({ cfg, state, fetchFn = fetch, nowMs, log = consol
     ifs.more = null;
   }
   const tail = ironflowMore(ifs, nowMs, cfg);
-  // the fresh interval goes before an old tail only for movement newer than the last full fresh read;
-  // without it the whole page budget goes to the tail
-  const moving = !tail || (gate.open && (gate.moveMs ?? 0) > tail.freshMs);
+  // the fresh interval goes before an old tail only for movement newer than the last full fresh read:
+  // the gate extreme after that frontier, or a >= threshold move in the closed candles that opened
+  // at or after it (an older extreme in the hold window cannot mask a new move). Otherwise all pages go to the tail.
+  const moving = !tail || (gate.open && (gate.moveMs ?? 0) > tail.freshMs)
+    || moveSince(candles, nowMs, tail.freshMs) >= cfg.gateMovePct;
   if (!gate.open && tail) {
     gate.open = true;
     gate.reason = 'догрузка выборки';
