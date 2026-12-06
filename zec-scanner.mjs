@@ -21,7 +21,8 @@
 //   5. Taker flow for an alert that is sent, last WINDOW_MIN minutes:
 //      free Hyperliquid WebSocket trade tape (aggressor buys minus sells per taker);
 //      only when that delta is big in the alert's direction, one Ironflow SQL call
-//      (10 credits) replaces it with the exact open-minus-close per wallet.
+//      (10 credits) replaces it with the exact open-minus-close per wallet, paid only
+//      from overflow that would have been discarded at BURST (polling never needs it).
 //   6. Balances of labelled exchange addresses (ShieldedScan): snapshot every
 //      EXCHANGE_SNAPSHOT_MIN at the source block's time (kept 24 h in state; a block older than
 //      EXCHANGE_MAX_LAG_MIN is not used); alerts show the net change since the previous fan
@@ -135,7 +136,7 @@ export function emptyState() {
     // remaining/limit: daily credits; month: {remaining, limit, resetMs, atMs} from the last answer (free key);
     // usageTryMs: last GET /v1/usage (free, at most hourly); okMs: last successful liquidation call (covers the
     // moves before it in the gate); tokens: credit bucket, ts: its last refill
-    ironflow: { lastCallMs: 0, okMs: 0, backoffUntilMs: 0, remaining: null, limit: null, month: null, usageTryMs: 0, lastError: '', tokens: null, ts: 0 },
+    ironflow: { lastCallMs: 0, okMs: 0, backoffUntilMs: 0, remaining: null, limit: null, month: null, usageTryMs: 0, lastError: '', tokens: null, ts: 0, surplus: 0 },
     // Telegram messages not yet confirmed: {id, kind, text, createdMs, expireMs, attempts, nextTryMs, status, runId, unknowns, dup, carried, breachMs, side}
     outbox: [],
     // messages whose delivery stayed unconfirmed even after the single marked resend (or were lost): shown once in the next alert
@@ -286,6 +287,7 @@ const fmtWait = (ms) => {
 const IRONFLOW_USAGE_URL = 'https://api.ironflow.sh/v1/usage';
 const USAGE_REFRESH_MS = 60 * MIN;
 export const SQL_CREDITS = 10;
+export const POLL_CREDITS = 1; // one liquidation page; ironflowAdmit uses this as the token floor
 const burstOf = (cfg) => Math.max(1, Number(cfg.ironflowBurst) || 0);
 const bucketOn = (cfg) => cfg.ironflowDailyBudget > 0;
 
@@ -352,6 +354,7 @@ export function isNight(cfg, nowMs) {
 }
 const minGapSec = (cfg, nowMs) => (isNight(cfg, nowMs) ? Math.max(cfg.ironflowMinGapSec, cfg.nightMinGapSec) : cfg.ironflowMinGapSec);
 
+
 // Fill the bucket up to BURST (never above what the month has left) by elapsed time.
 // Missing tokens (migrated state) starts full.
 export function refillIronflow(ifs, cfg, nowMs) {
@@ -366,9 +369,20 @@ export function refillIronflow(ifs, cfg, nowMs) {
     ifs.ts = nowMs;
   } else if (nowMs > ifs.ts) {
     const rate = refillRate(cfg, ifs, nowMs);
-    if (rate > 0) ifs.tokens = Math.min(burst, ifs.tokens + (nowMs - ifs.ts) * rate);
+    if (rate > 0) {
+      const add = (nowMs - ifs.ts) * rate;
+      const room = Math.max(0, burst - ifs.tokens);
+      if (add > room) {
+        ifs.tokens = burst;
+        ifs.surplus = Math.min(burst, Math.max(0, ifs.surplus || 0) + (add - room));
+      } else {
+        ifs.tokens += add;
+      }
+    }
     ifs.ts = nowMs;
   }
+  if (!Number.isFinite(ifs.surplus) || ifs.surplus < 0) ifs.surplus = 0;
+  if (ifs.surplus > burst) ifs.surplus = burst;
   if (ifs.tokens > burst) ifs.tokens = burst;
   if (ifs.tokens < 0) ifs.tokens = 0;
   return ifs.tokens;
@@ -392,9 +406,9 @@ export function ironflowAdmit(state, cfg, nowMs) {
     const wait = (ifs.lastCallMs || 0) + gapSec * 1000 - nowMs;
     return { ok: false, reason: `Ironflow: пауза между запросами${isNight(cfg, nowMs) ? ' (ночь)' : ''}, следующий через ${fmtWait(wait)}` };
   }
-  if (bucketOn(cfg) && ifs.tokens < 1) {
+  if (bucketOn(cfg) && ifs.tokens < POLL_CREDITS) {
     const rate = refillRate(cfg, ifs, nowMs);
-    const wait = rate > 0 ? (1 - ifs.tokens) / rate : Infinity;
+    const wait = rate > 0 ? (POLL_CREDITS - ifs.tokens) / rate : Infinity;
     return { ok: false, reason: `бюджет Ironflow: кредитов ${fmtTokens(ifs.tokens)} из ${burstOf(cfg)}, следующий ${Number.isFinite(wait) ? `через ${fmtWait(wait)}` : 'после сброса месяца'}` };
   }
   return { ok: true, reason: '' };
@@ -408,7 +422,7 @@ export function formatIronflowDiag(state, cfg, nowMs) {
     (m ? ` month=${m.remaining}${m.limit != null ? '/' + m.limit : ''}` : '');
   if (!bucketOn(cfg)) return `Ironflow без лимита${credits}`;
   const perDay = refillRate(cfg, ifs, nowMs) * IRONFLOW_DAY_MS;
-  return `Ironflow bucket ${fmtTokens(ifs.tokens)}/${burstOf(cfg)} +${perDay.toFixed(0)}/d${m ? '' : ' (fallback)'}${isNight(cfg, nowMs) ? ' night' : ''}${credits}`;
+  return `Ironflow bucket ${fmtTokens(ifs.tokens)}/${burstOf(cfg)} +${perDay.toFixed(0)}/d surplus=${fmtTokens(ifs.surplus || 0)}${m ? '' : ' (fallback)'}${isNight(cfg, nowMs) ? ' night' : ''}${credits}`;
 }
 
 // ---------- fan detection ----------
@@ -515,6 +529,11 @@ function fanConclusion(kind, flow, cfg, fr) {
   return '⚪ Тейкеры около нуля';
 }
 
+// Ironflow list was cut at MAX_PAGES while pagination.has_more was still true.
+export function formatLiqCoverage({ pages, maxPages }) {
+  return `неполная выборка, ${pages} из ${maxPages}+ стр.`;
+}
+
 export function formatAlert(kind, ep, ctx) {
   const { priceNow, cfg, credits, nowMs } = ctx;
   const fr = freshness(ep, priceNow, nowMs, cfg);
@@ -530,6 +549,7 @@ export function formatAlert(kind, ep, ctx) {
     ['цена сейчас', priceNow ? priceNow.toFixed(2) : '—'], ['сдвиг цены', fmtPct(fr.shiftPct)],
     ['прошло после ликвидаций', `${fr.ageMin.toFixed(1)} мин`],
     ['сумма ликвидаций', fmtUsd(ep.vol)], ['адресов', String(ep.addrs)], ['окно веера', `${cfg.windowMin} мин`]];
+  if (ctx.liqTruncated) stats.push(['ликвидации покрытие', formatLiqCoverage(ctx.liqTruncated)]);
   if (kind === 'long' && fr.bounced) stats.push(['статус', `ушла вверх (${fmtPct(fr.shiftPct)} > ${cfg.maxBouncePct}%)`]);
   if (kind === 'short') stats.push(['окно наблюдения', `до ${fmtBkk(ep.breachMs + cfg.exitWatchMin * MIN).slice(0, 5)} (${cfg.exitWatchMin} мин)`]);
   if (tk) stats.push(...tk.stats);
@@ -617,8 +637,13 @@ export async function fetchTakerFlow(fetchFn, cfg, ifs, kind, toMs, log = consol
   if (!/^[A-Za-z0-9:_\-\/]+$/.test(cfg.market)) return null;
   const left = creditsLeft(ifs, nowMs);
   if (left != null && left <= cfg.lowCredits + SQL_CREDITS) { log(`taker flow skipped: credits ${left}`); return null; }
-  if (bucketOn(cfg) && refillIronflow(ifs, cfg, nowMs) < SQL_CREDITS) { log(`taker flow skipped: bucket ${fmtTokens(ifs.tokens)} < ${SQL_CREDITS}`); return null; }
-  spendIronflow(ifs, cfg, nowMs, SQL_CREDITS);
+  // SQL is paid from overflow banked at BURST, never from the poll tokens.
+  refillIronflow(ifs, cfg, nowMs);
+  if (bucketOn(cfg) && (ifs.surplus || 0) < SQL_CREDITS) {
+    log(`taker flow skipped: surplus ${fmtTokens(ifs.surplus || 0)} < ${SQL_CREDITS}`);
+    return null;
+  }
+  if (bucketOn(cfg)) ifs.surplus -= SQL_CREDITS;
   try {
     const j = await postJson(fetchFn, IRONFLOW_SQL_URL, { sql: takerFlowSql(cfg, kind, toMs - cfg.windowMin * MIN, toMs) }, 10_000, ironflowAuth(cfg));
     noteCredits(ifs, j.credits, null, nowMs);
@@ -1061,7 +1086,8 @@ export async function fetchCandles(fetchFn, cfg, nowMs, fromMs = nowMs - (cfg.wi
   }, 10_000);
 }
 
-// Returns {ok, rows, credits, headers (of the last answer), pages (served, 1 credit each), status}. Never throws.
+// Returns {ok, rows, credits, headers (of the last answer), pages (served, 1 credit each),
+// truncated (true when pagination.has_more remained after the last page we took), status}. Never throws.
 export async function fetchIronflow(fetchFn, cfg, nowMs) {
   const from = nowMs - cfg.lookbackMin * MIN;
   const headers = { accept: 'application/json', 'user-agent': USER_AGENT, ...ironflowAuth(cfg) };
@@ -1078,9 +1104,9 @@ export async function fetchIronflow(fetchFn, cfg, nowMs) {
       last = r.headers;
       if (r.status === 429) {
         const ra = Number(r.headers?.get?.('retry-after'));
-        return { ok: false, status: 429, rows, credits, headers: last, pages, retryAfterSec: Number.isFinite(ra) && ra > 0 ? ra : null };
+        return { ok: false, status: 429, rows, credits, headers: last, pages, truncated: !!cursor, retryAfterSec: Number.isFinite(ra) && ra > 0 ? ra : null };
       }
-      if (!r.ok) return { ok: false, status: r.status, rows, credits, headers: last, pages };
+      if (!r.ok) return { ok: false, status: r.status, rows, credits, headers: last, pages, truncated: !!cursor };
       const j = await r.json();
       pages++;
       if (Array.isArray(j.data)) rows.push(...j.data);
@@ -1088,9 +1114,9 @@ export async function fetchIronflow(fetchFn, cfg, nowMs) {
       cursor = j.pagination?.has_more ? j.pagination.next_cursor : null;
       if (!cursor) break;
     }
-    return { ok: true, status: 200, rows, credits, headers: last, pages };
+    return { ok: true, status: 200, rows, credits, headers: last, pages, truncated: !!cursor };
   } catch (e) {
-    return { ok: false, status: 0, rows, credits, headers: last, pages, error: String(e?.message || e) };
+    return { ok: false, status: 0, rows, credits, headers: last, pages, truncated: !!cursor, error: String(e?.message || e) };
   }
 }
 
@@ -1468,6 +1494,7 @@ export async function runTick({ cfg, state, fetchFn = fetch, nowMs, log = consol
     log(`Ironflow credits low (${left}), backoff ${cfg.lowCreditsBackoffMin} min`);
   }
 
+  if (res.truncated) log(`Ironflow: truncated sample, ${res.pages} pages, more remain`);
   out.added = mergeFills(state, res.rows, nowMs, cfg.lookbackMin + cfg.episodeCooldownMin + 15);
   const priceNow = gate.priceNow ?? state.fills.at(-1)?.px ?? null;
 
@@ -1499,7 +1526,7 @@ export async function runTick({ cfg, state, fetchFn = fetch, nowMs, log = consol
     if (side === 'long' && !fr.fresh && !cfg.sendStale) send = false;
     const flow = send ? await takerFlow({ fetchFn, cfg, ifs, tape, kind: side, nowMs, fills: state.fills, log }) : null;
     const exRows = send ? await exchangeRows({ fetchFn, cfg, state, nowMs, fromMs: fanBefore, toMs: nowMs, label: 'fan', log }) : null;
-    const text = formatAlert(side, ep, { priceNow, cfg, credits: creditsOf(ifs, nowMs), nowMs, flow, exRows, unconfirmed: send ? state.unconfirmed : null });
+    const text = formatAlert(side, ep, { priceNow, cfg, credits: creditsOf(ifs, nowMs), nowMs, flow, exRows, unconfirmed: send ? state.unconfirmed : null, liqTruncated: res.truncated ? { pages: res.pages, maxPages: cfg.maxPages } : null });
     if (send) {
       const id = `alert:${side}:${ep.breachMs}`;
       // the "undelivered earlier" lines now travel inside this alert; if it is lost too they come back
