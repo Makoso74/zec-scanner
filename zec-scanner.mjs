@@ -14,9 +14,11 @@
 //      IRONFLOW_MONTH_RESERVE), or at IRONFLOW_DAILY_BUDGET a day while that is unknown.
 //      Liquidation calls keep a minimum pause of IRONFLOW_MIN_GAP_SEC, NIGHT_MIN_GAP_SEC
 //      from NIGHT_START to NIGHT_END (hours, Asia/Bangkok). A poll fetches at most
-//      min(IRONFLOW_MAX_PAGES, floor(tokens)) pages (1 credit a page). A truncated list
-//      does not mark the move covered (okMs); the next admitted tick continues from the
-//      saved cursor until the list is complete or the window leaves LOOKBACK_MIN.
+//      min(IRONFLOW_MAX_PAGES, floor(tokens)) pages (1 credit a page). A cut list is
+//      never marked covered (okMs) and keeps ONE unfinished tail (state.ironflow.more).
+//      Each poll reads the fresh interval since the tail first (new movement before old
+//      leftovers), then spends leftover pages on the tail; the tail is dropped when
+//      complete or past LOOKBACK_MIN.
 //   2. Ironflow REST: ZEC-PERP liquidations for the last LOOKBACK_MIN.
 //   3. Fan detection per side in a sliding 5-min window (USD volume + unique addresses).
 //   4. One Telegram alert per episode (HTML: human block + stats in <blockquote expandable>);
@@ -137,9 +139,10 @@ export function emptyState() {
     // blockedUntil: after 429 (Retry-After)
     exchanges: { v: EX_SCHEMA, snaps: [], names: {}, src: null, lastFetchMs: 0, lastAttemptMs: 0, blockedUntil: 0 },
     // remaining/limit: daily credits; month: {remaining, limit, resetMs, atMs} from the last answer (free key);
-    // usageTryMs: last GET /v1/usage (free, at most hourly); okMs: last *complete* liquidation list
-    // (covers the moves before that window's end); more: {cursor, fromMs, toMs} while a truncated
-    // list is still inside lookback; tokens: credit bucket, ts: its last refill
+    // usageTryMs: last GET /v1/usage (free, at most hourly); okMs: everything before it is read (covers
+    // the moves before it in the gate); more: the one unfinished tail {fromMs, toMs, cursor|null, freshMs}
+    // while it is inside lookback (cursor null = continue by time from fromMs; freshMs = where the next
+    // fresh read starts); tokens: credit bucket, ts: its last refill
     ironflow: { lastCallMs: 0, okMs: 0, backoffUntilMs: 0, remaining: null, limit: null, month: null, usageTryMs: 0, lastError: '', tokens: null, ts: 0, surplus: 0, more: null },
     // Telegram messages not yet confirmed: {id, kind, text, createdMs, expireMs, attempts, nextTryMs, status, runId, unknowns, dup, carried, breachMs, side}
     outbox: [],
@@ -403,7 +406,7 @@ export function ironflowPageBudget(cfg, ifs, nowMs) {
 // Unfinished liquidation list still inside lookback, or null (and then the caller clears ifs.more).
 export function ironflowMore(ifs, nowMs, cfg) {
   const m = ifs?.more;
-  if (!m || !m.cursor || !Number.isFinite(m.fromMs) || !Number.isFinite(m.toMs)) return null;
+  if (!m || !Number.isFinite(m.fromMs) || !Number.isFinite(m.toMs) || !Number.isFinite(m.freshMs)) return null;
   if (nowMs - m.toMs > cfg.lookbackMin * MIN) return null;
   return m;
 }
@@ -549,9 +552,9 @@ function fanConclusion(kind, flow, cfg, fr) {
   return '⚪ Тейкеры около нуля';
 }
 
-// Ironflow list was cut at MAX_PAGES while pagination.has_more was still true.
-export function formatLiqCoverage({ pages, maxPages }) {
-  return `неполная выборка, ${pages} из ${maxPages}+ стр.`;
+// Ironflow list not read to the end (page budget, MAX_PAGES or has_more without a cursor).
+export function formatLiqCoverage({ pages }) {
+  return `неполная выборка: прочитано ${pages} стр., список не дочитан`;
 }
 
 export function formatAlert(kind, ep, ctx) {
@@ -1106,8 +1109,14 @@ export async function fetchCandles(fetchFn, cfg, nowMs, fromMs = nowMs - (cfg.wi
   }, 10_000);
 }
 
-// Returns {ok, rows, credits, headers, pages (served, 1 credit each), truncated, cursor,
-// fromMs, toMs, status}. opts: {fromMs, toMs, cursor, maxPages}. Never throws.
+// Returns {ok, rows, credits, headers, pages (served, 1 credit each), truncated, next, noCursor, status}.
+// truncated: the list goes on past what we read. next: where to resume it, {fromMs, toMs, cursor|null},
+// or null when it cannot be resumed. Without a next_cursor (has_more=true, noCursor) it resumes by time:
+// the API orders by timestamp ascending (default order=asc, which we do not override), so the rows read
+// are the oldest and the last one is the frontier; that order is checked on the rows themselves and
+// never assumed. One ms back, because the API does not say whether `from` is inclusive; mergeFills
+// drops the repeats. No progress or unproven order -> no next (the move stays unchecked).
+// opts: {fromMs, toMs, cursor, maxPages}. Never throws.
 export async function fetchIronflow(fetchFn, cfg, nowMs, opts = {}) {
   const toMs = Number.isFinite(opts.toMs) ? opts.toMs : nowMs;
   const fromMs = Number.isFinite(opts.fromMs) ? opts.fromMs : toMs - cfg.lookbackMin * MIN;
@@ -1115,10 +1124,19 @@ export async function fetchIronflow(fetchFn, cfg, nowMs, opts = {}) {
   const headers = { accept: 'application/json', 'user-agent': USER_AGENT, ...ironflowAuth(cfg) };
   const rows = [];
   let cursor = opts.cursor || null;
+  let noCursor = false;
   let credits = null;
   let last = null;
   let pages = 0;
-  const done = (extra) => ({ rows, credits, headers: last, pages, truncated: !!cursor, cursor: cursor || null, fromMs, toMs, ...extra });
+  const resume = () => {
+    if (cursor) return { fromMs, toMs, cursor };
+    if (!noCursor) return null;
+    const ts = rows.map((r) => Number(r.timestamp));
+    const asc = ts.length > 0 && ts.every((t, i) => Number.isFinite(t) && (i === 0 || t >= ts[i - 1]));
+    const from = asc ? ts[ts.length - 1] - 1 : NaN;
+    return from > fromMs && from < toMs ? { fromMs: from, toMs, cursor: null } : null;
+  };
+  const done = (extra) => ({ rows, credits, headers: last, pages, truncated: !!cursor || noCursor, next: resume(), noCursor, ...extra });
   try {
     for (let page = 0; page < maxPages; page++) {
       const q = new URLSearchParams({ market: cfg.market, from: String(fromMs), to: String(toMs), limit: '1000' });
@@ -1134,13 +1152,52 @@ export async function fetchIronflow(fetchFn, cfg, nowMs, opts = {}) {
       pages++;
       if (Array.isArray(j.data)) rows.push(...j.data);
       if (j.credits) credits = j.credits;
-      cursor = j.pagination?.has_more ? j.pagination.next_cursor : null;
+      cursor = j.pagination?.has_more ? j.pagination.next_cursor || null : null;
+      noCursor = !!j.pagination?.has_more && !cursor;
       if (!cursor) break;
     }
     return done({ ok: true, status: 200 });
   } catch (e) {
     return done({ ok: false, status: 0, error: String(e?.message || e) });
   }
+}
+
+// One poll's reads, newest first: the fresh interval since the tail (or the lookback when there is
+// none), then leftover pages on the unfinished tail. Rows of both go to the caller to merge.
+// `fresh` false = no new movement, the whole budget goes to the tail. Returns the merged answer plus
+//   more: the one tail to keep (the newest cut wins; an older unread tail is given up),
+//   coveredMs: set only when everything up to it was read and nothing is left or given up.
+export async function pollIronflow({ fetchFn, cfg, ifs, nowMs, budget, fresh = true, log = console.log }) {
+  const tail = ironflowMore(ifs, nowMs, cfg);
+  const reads = [];
+  const read = async (opts) => {
+    const r = await fetchIronflow(fetchFn, cfg, nowMs, opts);
+    if (r.noCursor) log(`::warning title=Ironflow list cut::has_more=true without next_cursor, ${r.next ? 'continuing by time from the last row' : 'order or progress not proven, window left unchecked'}`);
+    reads.push(r);
+    return r;
+  };
+  const f = fresh || !tail ? await read({ fromMs: tail ? tail.freshMs : undefined, toMs: nowMs, maxPages: budget }) : null;
+  const left = budget - (f?.pages || 0);
+  const t = tail && left >= 1 && (!f || (f.ok && !f.truncated)) ? await read({ fromMs: tail.fromMs, toMs: tail.toMs, cursor: tail.cursor, maxPages: left }) : null;
+  let more = null;
+  let lost = false;
+  if (f?.truncated) {
+    more = f.next ? { ...f.next, freshMs: nowMs } : null;
+    lost = !f.next || !!tail;
+    if (tail) log('Ironflow: older unfinished sample given up for the newer one');
+  } else if (tail) {
+    const freshMs = f?.ok ? nowMs : tail.freshMs;
+    if (t?.truncated) { more = t.next ? { ...t.next, freshMs } : null; lost = !t.next; }
+    else if (!t?.ok) more = { ...tail, freshMs }; // not read (no pages left, or a failed start): still unfinished
+  }
+  const bad = reads.find((r) => !r.ok);
+  const covered = reads.length > 0 && !bad && !more && !lost;
+  return {
+    ok: !bad, status: bad ? bad.status : 200, retryAfterSec: bad?.retryAfterSec ?? null, error: bad?.error,
+    rows: reads.flatMap((r) => r.rows), pages: reads.reduce((n, r) => n + r.pages, 0),
+    credits: reads.map((r) => r.credits).filter(Boolean).at(-1) ?? null, headers: reads.at(-1)?.headers ?? null,
+    truncated: !!more || lost, more, coveredMs: covered ? (f ? nowMs : tail.freshMs) : null,
+  };
 }
 
 // ---------- Telegram delivery ----------
@@ -1486,7 +1543,8 @@ export async function runTick({ cfg, state, fetchFn = fetch, nowMs, log = consol
     log('Ironflow: unfinished sample expired (lookback)');
     ifs.more = null;
   }
-  if (!gate.open && ironflowMore(ifs, nowMs, cfg)) {
+  const moving = gate.open; // new movement: the fresh interval is read before any old tail
+  if (!moving && ironflowMore(ifs, nowMs, cfg)) {
     gate.open = true;
     gate.reason = 'догрузка выборки';
   }
@@ -1504,18 +1562,14 @@ export async function runTick({ cfg, state, fetchFn = fetch, nowMs, log = consol
   const budget = ironflowPageBudget(cfg, ifs, nowMs);
   spendIronflow(ifs, cfg, nowMs, 1); // the first page, before the call: a timed-out tick cannot reuse it
   ifs.lastCallMs = nowMs;
-  const more = ironflowMore(ifs, nowMs, cfg);
-  if (more) log('Ironflow: continuing truncated sample');
-  const res = await fetchIronflow(fetchFn, cfg, nowMs, more
-    ? { fromMs: more.fromMs, toMs: more.toMs, cursor: more.cursor, maxPages: budget }
-    : { maxPages: budget });
+  if (ironflowMore(ifs, nowMs, cfg)) log('Ironflow: unfinished sample, ' + (moving ? 'fresh interval first' : 'no new movement, continuing it'));
+  const res = await pollIronflow({ fetchFn, cfg, ifs, nowMs, budget, fresh: moving, log });
   out.ironflow = res;
   if (res.pages > 1) spendIronflow(ifs, cfg, nowMs, res.pages - 1);
   noteCredits(ifs, res.credits, res.headers, nowMs);
-  // A complete window covers moves up to its end (toMs). A truncated one must not:
-  // the next admitted tick continues from the saved cursor.
-  if (res.truncated && res.cursor) ifs.more = { cursor: res.cursor, fromMs: res.fromMs, toMs: res.toMs };
-  else if (res.ok) { ifs.more = null; ifs.okMs = res.toMs; }
+  // Covered only up to what is fully read; the one unfinished tail (if any) waits in ifs.more.
+  ifs.more = res.more;
+  if (res.coveredMs != null) ifs.okMs = Math.max(ifs.okMs || 0, res.coveredMs);
   if (!res.ok) {
     const mins = res.status === 429
       ? Math.max(cfg.rateLimitBackoffMin, (res.retryAfterSec || 0) / 60)
@@ -1565,7 +1619,7 @@ export async function runTick({ cfg, state, fetchFn = fetch, nowMs, log = consol
     if (side === 'long' && !fr.fresh && !cfg.sendStale) send = false;
     const flow = send ? await takerFlow({ fetchFn, cfg, ifs, tape, kind: side, nowMs, fills: state.fills, log }) : null;
     const exRows = send ? await exchangeRows({ fetchFn, cfg, state, nowMs, fromMs: fanBefore, toMs: nowMs, label: 'fan', log }) : null;
-    const text = formatAlert(side, ep, { priceNow, cfg, credits: creditsOf(ifs, nowMs), nowMs, flow, exRows, unconfirmed: send ? state.unconfirmed : null, liqTruncated: res.truncated ? { pages: res.pages, maxPages: cfg.maxPages } : null });
+    const text = formatAlert(side, ep, { priceNow, cfg, credits: creditsOf(ifs, nowMs), nowMs, flow, exRows, unconfirmed: send ? state.unconfirmed : null, liqTruncated: res.truncated ? { pages: res.pages } : null });
     if (send) {
       const id = `alert:${side}:${ep.breachMs}`;
       // the "undelivered earlier" lines now travel inside this alert; if it is lost too they come back
