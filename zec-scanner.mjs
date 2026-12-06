@@ -16,9 +16,10 @@
 //      from NIGHT_START to NIGHT_END (hours, Asia/Bangkok). A poll fetches at most
 //      min(IRONFLOW_MAX_PAGES, floor(tokens)) pages (1 credit a page). A cut list is
 //      never marked covered (okMs) and keeps ONE unfinished tail (state.ironflow.more).
-//      Each poll reads the fresh interval since the tail first (new movement before old
-//      leftovers), then spends leftover pages on the tail; the tail is dropped when
-//      complete or past LOOKBACK_MIN.
+//      A poll reads the fresh interval since the tail first only for movement newer than
+//      the last full fresh read (new movement before old leftovers); otherwise all pages
+//      go to the tail. The tail is dropped when complete or past LOOKBACK_MIN. okMs never
+//      passes a window given up unread: it drops to that window's start.
 //   2. Ironflow REST: ZEC-PERP liquidations for the last LOOKBACK_MIN.
 //   3. Fan detection per side in a sliding 5-min window (USD volume + unique addresses).
 //   4. One Telegram alert per episode (HTML: human block + stats in <blockquote expandable>);
@@ -239,18 +240,26 @@ export function shouldTriggerGate(candles, nowMs, cfg, ironflowState) {
     .map((c) => ({ t: +c.t, o: +c.o, h: +c.h, l: +c.l, c: +c.c, v: +c.v }))
     .filter((c) => Number.isFinite(c.c) && c.t + MIN <= nowMs)
     .sort((a, b) => a.t - b.t);
-  const res = { open: false, reason: 'quiet', movePct: 0, dropPct: 0, risePct: 0, volRatio: 0, priceNow: null, candles: closed.length };
+  // moveMs: when the move that opened the gate happened (its extreme reached); null for a heartbeat
+  const res = { open: false, reason: 'quiet', movePct: 0, dropPct: 0, risePct: 0, volRatio: 0, priceNow: null, moveMs: null, candles: closed.length };
   const sinceHb = nowMs - (ironflowState?.lastCallMs || 0);
   const hbDue = cfg.heartbeatIronflowMin > 0 && sinceHb >= cfg.heartbeatIronflowMin * MIN;
 
   if (closed.length) {
-    // 5-candle move ending `ago` candles back (hi/lo of the window against its last close)
+    // 5-candle move ending `ago` candles back (hi/lo of the window against its last close);
+    // atMs: end of the first candle that reached the move's extreme (lowest low after the high, or highest high after the low)
     const moveEnding = (ago) => {
       const w = closed.slice(Math.max(0, closed.length - ago - cfg.windowMin), closed.length - ago);
       const close = w[w.length - 1].c;
       const hi = Math.max(...w.map((c) => c.h));
       const lo = Math.min(...w.map((c) => c.l));
-      return { close, dropPct: ((hi - close) / hi) * 100, risePct: ((close - lo) / lo) * 100 };
+      const dropPct = ((hi - close) / hi) * 100;
+      const risePct = ((close - lo) / lo) * 100;
+      const after = (price, key) => w.slice(w.findIndex((c) => c[key] === price));
+      const ext = dropPct >= risePct
+        ? after(hi, 'h').reduce((m, c) => (c.l < m.l ? c : m))
+        : after(lo, 'l').reduce((m, c) => (c.h > m.h ? c : m));
+      return { close, dropPct, risePct, atMs: ext.t + MIN };
     };
     const now5 = moveEnding(0);
     res.priceNow = now5.close;
@@ -264,8 +273,8 @@ export function shouldTriggerGate(candles, nowMs, cfg, ironflowState) {
       const base = avg(prev);
       res.volRatio = base > 0 ? avg(last5) / base : 0;
     }
-    if (res.movePct >= cfg.gateMovePct) { res.open = true; res.reason = `move ${res.movePct.toFixed(2)}%`; }
-    else if (cfg.gateVolRatio > 0 && res.volRatio >= cfg.gateVolRatio) { res.open = true; res.reason = `volume x${res.volRatio.toFixed(1)}`; }
+    if (res.movePct >= cfg.gateMovePct) { res.open = true; res.reason = `move ${res.movePct.toFixed(2)}%`; res.moveMs = now5.atMs; }
+    else if (cfg.gateVolRatio > 0 && res.volRatio >= cfg.gateVolRatio) { res.open = true; res.reason = `volume x${res.volRatio.toFixed(1)}`; res.moveMs = closed[closed.length - 1].t + MIN; }
     else {
       // the move ended, but a poll that was denied (empty bucket, min gap, night) still finds its fan
       // in the lookback; a move that ended before the last Ironflow call was already covered by it
@@ -274,7 +283,7 @@ export function shouldTriggerGate(candles, nowMs, cfg, ironflowState) {
         if (closed[closed.length - 1 - ago].t + MIN <= (ironflowState?.okMs || 0)) break;
         const m = moveEnding(ago);
         const pct = Math.max(m.dropPct, m.risePct);
-        if (pct >= cfg.gateMovePct) { res.open = true; res.reason = `move ${pct.toFixed(2)}% ${ago} мин назад`; break; }
+        if (pct >= cfg.gateMovePct) { res.open = true; res.reason = `move ${pct.toFixed(2)}% ${ago} мин назад`; res.moveMs = m.atMs; break; }
       }
     }
   } else {
@@ -1166,7 +1175,10 @@ export async function fetchIronflow(fetchFn, cfg, nowMs, opts = {}) {
 // none), then leftover pages on the unfinished tail. Rows of both go to the caller to merge.
 // `fresh` false = no new movement, the whole budget goes to the tail. Returns the merged answer plus
 //   more: the one tail to keep (the newest cut wins; an older unread tail is given up),
-//   coveredMs: set only when everything up to it was read and nothing is left or given up.
+//   okMs: full coverage after this poll. It grows only contiguously (a fully read window moves it to
+//   its end only if the window starts at or before okMs, or already before the lookback) and never
+//   passes the start of a window given up unread: it drops to it, so moves after it stay unchecked
+//   until a complete read of the lookback covers them again or they leave it.
 export async function pollIronflow({ fetchFn, cfg, ifs, nowMs, budget, fresh = true, log = console.log }) {
   const tail = ironflowMore(ifs, nowMs, cfg);
   const reads = [];
@@ -1179,24 +1191,29 @@ export async function pollIronflow({ fetchFn, cfg, ifs, nowMs, budget, fresh = t
   const f = fresh || !tail ? await read({ fromMs: tail ? tail.freshMs : undefined, toMs: nowMs, maxPages: budget }) : null;
   const left = budget - (f?.pages || 0);
   const t = tail && left >= 1 && (!f || (f.ok && !f.truncated)) ? await read({ fromMs: tail.fromMs, toMs: tail.toMs, cursor: tail.cursor, maxPages: left }) : null;
+  const lo = nowMs - cfg.lookbackMin * MIN;
   let more = null;
-  let lost = false;
+  let lostFrom = Infinity; // start of the oldest window given up unread
   if (f?.truncated) {
     more = f.next ? { ...f.next, freshMs: nowMs } : null;
-    lost = !f.next || !!tail;
-    if (tail) log('Ironflow: older unfinished sample given up for the newer one');
+    if (tail) { lostFrom = tail.fromMs; log('Ironflow: older unfinished sample given up for the newer one'); }
+    if (!f.next) lostFrom = Math.min(lostFrom, tail ? tail.freshMs : lo);
   } else if (tail) {
     const freshMs = f?.ok ? nowMs : tail.freshMs;
-    if (t?.truncated) { more = t.next ? { ...t.next, freshMs } : null; lost = !t.next; }
+    if (t?.truncated) { more = t.next ? { ...t.next, freshMs } : null; if (!t.next) lostFrom = tail.fromMs; }
     else if (!t?.ok) more = { ...tail, freshMs }; // not read (no pages left, or a failed start): still unfinished
   }
   const bad = reads.find((r) => !r.ok);
-  const covered = reads.length > 0 && !bad && !more && !lost;
+  let okMs = ifs.okMs || 0;
+  const reach = (fromMs, toMs) => { if (fromMs <= okMs || fromMs <= lo) okMs = Math.max(okMs, toMs); };
+  if (t?.ok && !t.truncated) reach(tail.fromMs, tail.freshMs); // the tail is older: first
+  if (f?.ok && !f.truncated) reach(tail ? tail.freshMs : lo, nowMs);
+  okMs = Math.min(okMs, lostFrom);
   return {
     ok: !bad, status: bad ? bad.status : 200, retryAfterSec: bad?.retryAfterSec ?? null, error: bad?.error,
     rows: reads.flatMap((r) => r.rows), pages: reads.reduce((n, r) => n + r.pages, 0),
     credits: reads.map((r) => r.credits).filter(Boolean).at(-1) ?? null, headers: reads.at(-1)?.headers ?? null,
-    truncated: !!more || lost, more, coveredMs: covered ? (f ? nowMs : tail.freshMs) : null,
+    truncated: !!more || lostFrom < Infinity, more, okMs,
   };
 }
 
@@ -1543,8 +1560,11 @@ export async function runTick({ cfg, state, fetchFn = fetch, nowMs, log = consol
     log('Ironflow: unfinished sample expired (lookback)');
     ifs.more = null;
   }
-  const moving = gate.open; // new movement: the fresh interval is read before any old tail
-  if (!moving && ironflowMore(ifs, nowMs, cfg)) {
+  const tail = ironflowMore(ifs, nowMs, cfg);
+  // the fresh interval goes before an old tail only for movement newer than the last full fresh read;
+  // without it the whole page budget goes to the tail
+  const moving = !tail || (gate.open && (gate.moveMs ?? 0) > tail.freshMs);
+  if (!gate.open && tail) {
     gate.open = true;
     gate.reason = 'догрузка выборки';
   }
@@ -1562,14 +1582,14 @@ export async function runTick({ cfg, state, fetchFn = fetch, nowMs, log = consol
   const budget = ironflowPageBudget(cfg, ifs, nowMs);
   spendIronflow(ifs, cfg, nowMs, 1); // the first page, before the call: a timed-out tick cannot reuse it
   ifs.lastCallMs = nowMs;
-  if (ironflowMore(ifs, nowMs, cfg)) log('Ironflow: unfinished sample, ' + (moving ? 'fresh interval first' : 'no new movement, continuing it'));
+  if (tail) log('Ironflow: unfinished sample, ' + (moving ? 'fresh interval first' : 'no new movement, continuing it'));
   const res = await pollIronflow({ fetchFn, cfg, ifs, nowMs, budget, fresh: moving, log });
   out.ironflow = res;
   if (res.pages > 1) spendIronflow(ifs, cfg, nowMs, res.pages - 1);
   noteCredits(ifs, res.credits, res.headers, nowMs);
   // Covered only up to what is fully read; the one unfinished tail (if any) waits in ifs.more.
   ifs.more = res.more;
-  if (res.coveredMs != null) ifs.okMs = Math.max(ifs.okMs || 0, res.coveredMs);
+  ifs.okMs = res.okMs;
   if (!res.ok) {
     const mins = res.status === 429
       ? Math.max(cfg.rateLimitBackoffMin, (res.retryAfterSec || 0) / 60)
