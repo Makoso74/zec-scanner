@@ -8,7 +8,9 @@
 //      until an Ironflow call covers it)
 //      or a volume spike opens the gate;
 //      otherwise Ironflow is NOT called, except a heartbeat call every
-//      HEARTBEAT_IRONFLOW_MIN (quiet cascades). Every Ironflow call (liquidations 1 credit
+//      HEARTBEAT_IRONFLOW_MIN (quiet cascades): it reads from the end of the last fully
+//      read poll, at most HEARTBEAT_IRONFLOW_MIN back, so quiet hours have no unread gap.
+//      Every Ironflow call (liquidations 1 credit
 //      a page, SQL 10) spends from one credit bucket (capacity IRONFLOW_BURST): it refills
 //      at the free key's monthly remainder spread to the month reset (less
 //      IRONFLOW_MONTH_RESERVE), or at IRONFLOW_DAILY_BUDGET a day while that is unknown.
@@ -1200,7 +1202,7 @@ export async function fetchIronflow(fetchFn, cfg, nowMs, opts = {}) {
 //   its end only if the window starts at or before okMs, or already before the lookback) and never
 //   passes the start of a window given up unread: it drops to it, so moves after it stay unchecked
 //   until a complete read of the lookback covers them again or they leave it.
-export async function pollIronflow({ fetchFn, cfg, ifs, nowMs, budget, fresh = true, log = console.log }) {
+export async function pollIronflow({ fetchFn, cfg, ifs, nowMs, budget, fresh = true, fromMs, log = console.log }) {
   const tail = ironflowMore(ifs, nowMs, cfg);
   const reads = [];
   const read = async (opts) => {
@@ -1209,10 +1211,10 @@ export async function pollIronflow({ fetchFn, cfg, ifs, nowMs, budget, fresh = t
     reads.push(r);
     return r;
   };
-  const f = fresh || !tail ? await read({ fromMs: tail ? tail.freshMs : undefined, toMs: nowMs, maxPages: budget }) : null;
+  const f = fresh || !tail ? await read({ fromMs: tail ? tail.freshMs : fromMs, toMs: nowMs, maxPages: budget }) : null;
   const left = budget - (f?.pages || 0);
   const t = tail && left >= 1 && (!f || (f.ok && !f.truncated)) ? await read({ fromMs: tail.fromMs, toMs: tail.toMs, cursor: tail.cursor, maxPages: left }) : null;
-  const lo = nowMs - cfg.lookbackMin * MIN;
+  const lo = Number.isFinite(fromMs) ? fromMs : nowMs - cfg.lookbackMin * MIN;
   let more = null;
   let lostFrom = Infinity; // start of the oldest window given up unread
   if (f?.truncated) {
@@ -1604,10 +1606,12 @@ export async function runTick({ cfg, state, fetchFn = fetch, nowMs, log = consol
   out.ironflowCalled = true;
   state.stats.ironflowCalls++;
   const budget = ironflowPageBudget(cfg, ifs, nowMs);
+  // heartbeat: from the end of the last fully read poll (okMs), at most one heartbeat interval back
+  const fromMs = gate.reason === 'heartbeat' ? Math.max(ifs.okMs || 0, nowMs - cfg.heartbeatIronflowMin * MIN) : undefined;
   spendIronflow(ifs, cfg, nowMs, 1); // the first page, before the call: a timed-out tick cannot reuse it
   ifs.lastCallMs = nowMs;
   if (tail) log('Ironflow: unfinished sample, ' + (moving ? 'fresh interval first' : 'no new movement, continuing it'));
-  const res = await pollIronflow({ fetchFn, cfg, ifs, nowMs, budget, fresh: moving, log });
+  const res = await pollIronflow({ fetchFn, cfg, ifs, nowMs, budget, fresh: moving, fromMs, log });
   out.ironflow = res;
   if (res.pages > 1) spendIronflow(ifs, cfg, nowMs, res.pages - 1);
   noteCredits(ifs, res.credits, res.headers, nowMs);
